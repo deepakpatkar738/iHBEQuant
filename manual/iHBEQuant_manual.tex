@@ -1,0 +1,308 @@
+% Compile twice with xelatex or lualatex.
+\documentclass[11pt,a4paper]{article}
+\usepackage[a4paper,left=22mm,right=22mm,top=19mm,bottom=21mm,headheight=14pt,headsep=3mm,footskip=9mm]{geometry}
+\usepackage{amsmath,booktabs,tabularx,array,graphicx,xcolor,fancyhdr,titlesec,enumitem,fancyvrb,caption}
+\usepackage{tikz}\usetikzlibrary{arrows.meta,shapes.geometric}
+\usepackage{fontspec}
+\setmainfont{AlegreyaSans}[Extension=.otf,UprightFont=*-Regular,BoldFont=*-Bold,ItalicFont=*-Italic,BoldItalicFont=*-BoldItalic,Numbers=Lining]
+\setmathrm{AlegreyaSans}[Extension=.otf,UprightFont=*-Regular,ItalicFont=*-Italic,Numbers=Lining]
+\setmonofont{lmmono10-regular.otf}[Scale=MatchLowercase]
+\definecolor{bbred}{HTML}{A40000}\definecolor{bbgreen}{HTML}{2F7F73}\definecolor{bbblue}{HTML}{1F5AA6}
+\usepackage[colorlinks,linkcolor=black,urlcolor=bbblue,pdftitle={iHBEQuant 2.0 manual},pdfauthor={Deepak Patkar}]{hyperref}
+\graphicspath{{../figures/}}
+\setlength{\parindent}{0pt}\setlength{\parskip}{5pt plus 1pt}
+\linespread{1.06}
+\emergencystretch=2em
+\titleformat{\section}{\Large\bfseries}{\textcolor{bbred}{\thesection}}{.6em}{}
+\titleformat{\subsection}{\large\bfseries}{\thesubsection}{.6em}{}
+\titlespacing*{\section}{0pt}{12pt plus 3pt}{3pt}
+\titlespacing*{\subsection}{0pt}{9pt plus 2pt}{2pt}
+\setlist{itemsep=2pt,topsep=2pt,parsep=0pt,leftmargin=*}
+\setlist[itemize]{label=\textcolor{bbblue}{$\bullet$}}
+\captionsetup{font=small,labelfont=bf,skip=5pt}
+\DefineVerbatimEnvironment{code}{Verbatim}{fontsize=\small,frame=leftline,framerule=1pt,rulecolor=\color{bbblue},framesep=8pt,xleftmargin=4pt}
+\newcommand{\key}[1]{\texttt{#1}}
+\newcommand{\hbdots}{\,\raisebox{.55ex}{.\kern.12em.\kern.12em.}\,}
+% \Ehb{MTA}: hydrogen bond energy; \Es{frag}{i}: energy of a structure
+\newcommand{\Ehb}[1]{E_{\mathrm{HB}}^{\mathrm{#1}}}
+\newcommand{\Es}[2]{E_{\mathrm{#1},#2}}
+\newcommand{\EM}{E_{\mathrm{M}}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+\pagestyle{fancy}\fancyhf{}\renewcommand{\headrulewidth}{0pt}
+\fancyfoot[L]{\small iHBEQuant 2.0}\fancyfoot[C]{\small Deepak Patkar}\fancyfoot[R]{\small\thepage}
+
+\begin{document}
+\thispagestyle{fancy}
+\begin{center}
+\includegraphics[width=120mm]{iHBEQuant_logo.pdf}\\[5mm]
+{\LARGE\bfseries User manual, version 2.0}\\[2mm]
+Deepak Patkar\\
+\url{https://github.com/deepakpatkar738/iHBEQuant}\\[1mm]
+December 2026
+\end{center}
+
+\section{What the program does}
+iHBEQuant gives the energy of each individual hydrogen bond in a molecular cluster. It uses the molecular tailoring approach (MTA). You give it a geometry; it finds the molecules and the hydrogen bonds, writes the Gaussian inputs, runs them if you wish, and combines the energies.
+
+For every hydrogen bond you get three numbers in kcal/mol:
+
+\begin{tabularx}{\linewidth}{@{}llY@{}}
+\toprule
+\textbf{MTA energy} & $\Ehb{MTA}$ & strength of the bond when the hydrogen bond network is present\\
+\textbf{Dimer energy} & $\Ehb{Dimer}$ & strength of the same bond when the network is not present, only its two molecules\\
+\textbf{Cooperativity} & $\Ehb{Coop}$ & the difference: what the network adds to the bond, or takes from it\\
+\bottomrule
+\end{tabularx}\smallskip
+
+\section{Installation and first test}
+You need Python 3.6 or newer; no extra packages are used. Gaussian 16 (\key{g16}) is needed only if the program should run the jobs itself. \key{formchk} is optional.
+
+\begin{code}
+git clone https://github.com/deepakpatkar738/iHBEQuant.git
+cd iHBEQuant/example
+python ../iHBEQuant.py
+\end{code}
+
+This reads the finished F1O2 calculation (two water molecules and one HF) and needs no Gaussian. The table should show MTA energies of 6.309, 7.623 and 11.740 kcal/mol for HB1, HB2 and HB3. Two more examples, a strong F–H\hbdots N bond and a ring with sulfur, run with \key{-c F1N2.cfg} and \key{-c O2S2.cfg}.
+
+To use the program elsewhere, for example on a cluster, copy the single file \key{iHBEQuant.py} and an \key{INPUT.cfg}.
+
+\section{Your own cluster, step by step}
+\begin{enumerate}
+\item Put the optimized geometry, for example \key{cluster.xyz}, and \key{INPUT.cfg} in one folder.
+\item In \key{INPUT.cfg}, set \key{xyz\_file}, \key{method}, \key{basis}, \key{charge} and \key{multiplicity}.
+\item Choose the \key{mode}: \key{gen} only writes the Gaussian inputs, \key{run} also runs them, and \key{cal} reads finished logs. With \key{gen} you can check the hydrogen bonds before any job starts.
+\item Run \key{python iHBEQuant.py}. Check that the number of monomers and hydrogen bonds is what you expect. If not, see Section~\ref{sec:thresholds}.
+\item After \key{gen}, submit the \key{.gjf} files through your queue and keep the \key{.log} files beside them. Then set \mbox{\key{mode = cal}} and run the program again.
+\item Read \key{cluster/cluster\_summary.txt}.
+\end{enumerate}
+
+\subsection*{Command line}
+\begin{tabularx}{\linewidth}{@{}lY@{}}
+\toprule
+\key{-c FILE}, \key{-{}-config FILE} & use another configuration file (default \key{INPUT.cfg})\\
+\key{-v}, \key{-{}-verbose} & also print the energies as they are computed\\
+\key{-{}-version} & print the version number\\
+\bottomrule
+\end{tabularx}\smallskip
+
+\section{Method}
+Take a hydrogen bond between molecules (monomers) M$_i$ and M$_j$ of a parent cluster M. Four calculations give its energy when the hydrogen bond network is present:
+\begin{equation}
+\Ehb{MTA} = \Es{frag}{i} + \Es{frag}{j} - \Es{frag}{ij} - \EM
+\end{equation}
+Here $\EM$ is the energy of the parent cluster, $\Es{frag}{i}$ that of the cluster without M$_i$, $\Es{frag}{j}$ without M$_j$, and $\Es{frag}{ij}$ without both. Three more calculations give the energy of the isolated dimer (pair), when the network is not present. This is the supramolecular approach:
+\begin{equation}
+\Ehb{Dimer} = \Es{mono}{i} + \Es{mono}{j} - \Es{dimer}{ij}
+\end{equation}
+The cooperativity is the difference between the two:
+\begin{equation}
+\Ehb{Coop} = \Ehb{MTA} - \Ehb{Dimer}
+\end{equation}
+A positive value means that the network strengthens the bond, and a negative value that it weakens it. All molecules keep their cluster geometry, and no counterpoise correction is made. The factor from hartree to kcal/mol is 627.5095.
+
+In a cluster of two molecules nothing is left after removing both, so $\Es{frag}{ij}=0$, the MTA and dimer energies are equal, and the cooperativity is zero.
+
+\subsection*{Check on the whole cluster}
+The binding energy (BE) of the parent cluster is
+\begin{equation}
+E_{\mathrm{BE}} = \Bigl|\,\EM - \sum_k \Es{mono}{k}\Bigr|
+\end{equation}
+The summary compares it with the sum of all MTA energies and prints the difference as \emph{Total MTA error}, also per hydrogen bond. The two need not agree: in a cooperative cluster the same many-body energy is part of several bonds.
+
+\section{Workflow}
+Figure~\ref{fig:flow} shows the seven steps with the numbers of the F1O2 example. For $N$ molecules and $P$ hydrogen-bonded pairs, the program needs $1+2N+2P$ single points when $N>2$. For F1O2 these are 13. Figure~\ref{fig:algo} shows the decisions the program makes on the way.
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=\linewidth]{iHBEQuant_workflow.pdf}
+\caption{The seven steps of iHBEQuant for F1O2 at MP2/aug-cc-pVTZ. The energies under step 5 are in hartree.}
+\label{fig:flow}
+\end{figure}
+
+\begin{figure}[p]
+\centering
+\begin{tikzpicture}[x=1mm,y=1mm,>={Latex[length=2.4mm,width=2mm]},line width=.8pt,
+  every node/.style={font=\small,align=center},
+  box/.style={draw=black,fill=white,minimum width=46mm,minimum height=11mm,inner sep=1.5mm},
+  wide/.style={box,minimum width=92mm},
+  test/.style={diamond,draw=bbred,aspect=2.6,inner sep=.6mm,minimum width=46mm},
+  ends/.style={fill=black,text=white,font=\small\bfseries,rounded corners=3.2mm,minimum width=30mm,minimum height=7mm},
+  mode/.style={font=\ttfamily\bfseries,text=bbblue,fill=white,inner sep=1mm}]
+\node[ends] (start) at (0,0) {Start};
+\node[wide] (cfg) at (0,-15) {Read and check \key{INPUT.cfg}};
+\node[wide] (xyz) at (0,-33) {Take the next \key{.xyz} file and read the atoms};
+\node[wide] (geo) at (0,-49) {Group the atoms into molecules\\Find all D–H\hbdots A contacts inside the limits};
+\node[test] (hb) at (0,-69) {Hydrogen bond\\found?};
+\node[wide] (plan) at (0,-89) {List the structures: M, every mono$_i$ and frag$_i$,\\and frag$_{ij}$ and dimer$_{ij}$ for every bonded pair};
+\node[test] (mode) at (0,-108) {\key{mode}?};
+\node[box] (g1) at (-52,-128) {Write the inputs};
+\node[box] (g2) at (-52,-162) {Mark all energies\\as pending};
+\node[box] (r1) at (0,-128) {Write the inputs};
+\node[box] (r2) at (0,-145) {Run the jobs that have\\no finished log};
+\node[box] (r3) at (0,-162) {Read the logs};
+\node[box] (c2) at (52,-162) {Read the logs};
+\node[wide] (en) at (0,-182) {For every hydrogen bond:\\$\Ehb{MTA}$,\quad $\Ehb{Dimer}$,\quad $\Ehb{Coop}$};
+\node[wide] (sum) at (0,-198) {Binding energy $E_{\mathrm{BE}}$, sum of $\Ehb{MTA}$ and MTA error;\\write the summary};
+\node[test] (more) at (0,-216) {More files?};
+\node[ends] (stop) at (0,-234) {End};
+\foreach \a/\b in {start/cfg,cfg/xyz,xyz/geo,geo/hb,plan/mode,r1/r2,r2/r3,r3/en,g1/g2,en/sum,sum/more}{\draw[->] (\a)--(\b);}
+\draw[->] (hb)--node[right]{yes}(plan);
+\draw[->] (mode)--node[mode]{run}(r1);
+\draw[->] (mode.west)-|node[mode,pos=.25]{gen}(g1.north);
+\draw[->] (mode.east)-|node[mode,pos=.25]{cal}(c2.north);
+\draw[->] (g2.south)|-(en.west); \draw[->] (c2.south)|-(en.east);
+\draw[->] (more)--node[right]{no}(stop);
+\draw[->] (hb.east)--node[above,pos=.35]{no: print a warning}(80,-69)|-(more.east);
+\draw[->] (more.west)--node[above,pos=.12]{yes}(-80,-216)|-(xyz.west);
+\end{tikzpicture}
+\caption{The algorithm. When the logs are read, the program warns if a log is missing or incomplete, and the energies that need it stay pending. It also warns if a log has another geometry or level of theory. An error in one \key{.xyz} file is reported and the next file is taken.}
+\label{fig:algo}
+\end{figure}
+
+\section{The input file}
+\key{INPUT.cfg} has four sections. Everything after a \key{\#} is a comment. The table on page~\pageref{tab:keys} lists all keys; its last column gives the value that is used when a line is missing.
+
+\begin{tabularx}{\linewidth}{@{}l Y l@{}}
+\toprule
+\textbf{Key}\label{tab:keys} & \textbf{Meaning} & \textbf{If missing}\\
+\midrule
+\multicolumn{3}{@{}l}{\textcolor{bbred}{\textbf{[SYSTEM]}}}\\
+\key{xyz\_file} & one file, or a list such as \key{[a.xyz b.xyz]} & error\\
+\key{nproc} & processors for each Gaussian job & 8\\
+\key{mem} & memory for each Gaussian job & 4GB\\
+\key{chk} & \key{Y}: make \key{.fchk} files for all jobs; \key{N}: only for the whole cluster & N\\
+\addlinespace
+\multicolumn{3}{@{}l}{\textcolor{bbred}{\textbf{[THEORY]}}}\\
+\key{method} & method in Gaussian notation & B3LYP\\
+\key{basis} & basis set in Gaussian notation & 6-311+G(d,p)\\
+\key{keywords} & extra words for the route line, such as \key{scf=tight} & none\\
+\key{frq} & \key{Y}: add \key{freq} for the whole cluster & N\\
+\key{charge} & charge, used for every job & 0\\
+\key{multiplicity} & spin multiplicity, used for every job & 1\\
+\addlinespace
+\multicolumn{3}{@{}l}{\textcolor{bbred}{\textbf{[THRESHOLDS]}}}\\
+\key{covtol\_cutoff} & tolerance for a covalent bond, in Å & 0.5\\
+\key{HB\_acceptor} & elements allowed as acceptor & F, O, N, S\\
+\key{HB\_donor} & elements allowed as donor & F, O, N, S, C, Cl\\
+\key{neigh\_H\_cutoff} & search radius around H, in Å & 2.5\\
+\key{hb\_distance\_min}, \key{\_max} & limits for the H\hbdots A distance, in Å & 1.2, 2.5\\
+\key{hb\_angle\_min}, \key{\_max} & limits for the D–H\hbdots A angle, in degrees & 100, 180\\
+\addlinespace
+\multicolumn{3}{@{}l}{\textcolor{bbred}{\textbf{[RUN]}}}\\
+\key{mode} & \key{gen}, \key{run} or \key{cal} & gen\\
+\key{njob} & number of Gaussian jobs at the same time, for \key{run} & 1\\
+\bottomrule
+\end{tabularx}\smallskip
+
+A \key{run} uses up to \key{nproc} × \key{njob} processors.
+
+\subsection*{Run modes}
+\begin{tabularx}{\linewidth}{@{}lY@{}}
+\toprule
+\key{gen} & Writes the Gaussian inputs and stops. The summary lists the hydrogen bonds; the energies are \emph{pending}.\\
+\key{run} & Writes the inputs, runs the jobs that have no finished log, and computes the energies.\\
+\key{cal} & Reads the logs and computes the energies. It writes no inputs and starts no jobs.\\
+\bottomrule
+\end{tabularx}\smallskip
+
+An interrupted \key{run} can simply be started again; finished logs are kept. After any change of the geometry or \key{[THEORY]}, delete the old logs. The program warns only about geometry, method and basis.
+
+\section{Choosing the thresholds}\label{sec:thresholds}
+\textbf{Covalent bonds.} Two atoms are bonded when their distance differs from the sum of their covalent radii by no more than \key{covtol\_cutoff}. The radii are H 0.23, C 0.77, N 0.75, O 0.70, F 0.71, Si 1.11, P 1.06, S 1.05 and Cl 0.99~Å; other elements get 0.90~Å.
+
+\textbf{Hydrogen bonds.} A contact D–H\hbdots A counts when D and A are allowed elements in different molecules, and the H\hbdots A distance and the D–H\hbdots A angle are inside the limits.
+
+\begin{tabularx}{\linewidth}{@{}lY@{}}
+\toprule
+\textbf{Problem} & \textbf{What to change}\\
+\midrule
+Two molecules are counted as one & decrease \key{covtol\_cutoff}, for example to 0.3 for short, strong bonds\\
+One molecule is split into two & increase \key{covtol\_cutoff}\\
+A hydrogen bond is missing & increase \key{hb\_distance\_max} or decrease \key{hb\_angle\_min}\\
+A contact beyond 2.5 Å is missing & increase \key{neigh\_H\_cutoff} as well\\
+Too many weak contacts & decrease \key{hb\_distance\_max} or increase \key{hb\_angle\_min}\\
+\bottomrule
+\end{tabularx}\smallskip
+
+\section{Output}
+All files go to a folder named after the \key{.xyz} file. For F1O2 and the bond between M2 and M3:
+
+\begin{tabularx}{\linewidth}{@{}llY@{}}
+\toprule
+\key{F1O2\_M.gjf} & $\EM$ & parent cluster M\\
+\key{F1O2\_mono\_M2.gjf} & $\Es{mono}{i}$ & molecule M2 alone\\
+\key{F1O2\_frag\_M2.gjf} & $\Es{frag}{i}$ & cluster without M2\\
+\key{F1O2\_frag\_M2M3.gjf} & $\Es{frag}{ij}$ & cluster without M2 and M3 (overlap fragment)\\
+\key{F1O2\_dimer\_M2M3.gjf} & $\Es{dimer}{ij}$ & dimer (pair) of M2 and M3\\
+\key{F1O2\_summary.txt} &  & \textbf{the results}\\
+\bottomrule
+\end{tabularx}\smallskip
+
+The summary has four parts: the settings with the totals for the cluster, the hydrogen bond table, the energies in hartree behind each bond, and the coordinates with dipole moments. Atom labels such as O4 follow the atom order of the \key{.gjf} files, which can differ from the order in your \key{.xyz} file.
+
+\section{Worked example: F1O2}
+The hydrogen bond table of the example, at MP2/aug-cc-pVTZ:
+
+\begin{tabular*}{\linewidth}{@{\extracolsep{\fill}}llccccccc@{}}
+\toprule
+ & & \multicolumn{3}{c}{distance (Å)} & angle (°) & \multicolumn{3}{c}{energy $\Ehb{}$ (kcal/mol)}\\
+\cmidrule(lr){3-5}\cmidrule(lr){6-6}\cmidrule(l){7-9}
+ & D–H\hbdots A & D–H & H\hbdots A & D\hbdots A & D–H\hbdots A & MTA & Dimer & Coop\\
+\midrule
+HB1 & O1–H3\hbdots F7 & 0.973 & 2.058 & 2.866 & 139.14 & \phantom{0}6.309 & 3.418 & 2.891\\
+HB2 & O4–H5\hbdots O1 & 0.979 & 1.896 & 2.762 & 145.90 & \phantom{0}7.623 & 4.732 & 2.891\\
+HB3 & F7–H8\hbdots O4 & 0.957 & 1.640 & 2.570 & 162.83 & 11.740 & 8.850 & 2.890\\
+\bottomrule
+\end{tabular*}\smallskip
+
+HB3 can be checked by hand. F7–H8 is M3 and the acceptor O4 is in M2, so
+\begin{align*}
+\Ehb{MTA} &= -152.664962 - 176.673908 + 76.328820 + 253.028759 = 0.018709\ \text{hartree} = 11.74\ \text{kcal/mol}\\
+\Ehb{Dimer} &= -100.339640 - 76.328600 + 176.682344 = 0.014104\ \text{hartree} = 8.85\ \text{kcal/mol}
+\end{align*}
+The third molecule therefore adds 2.89 kcal/mol to this bond, about a quarter of its strength. In a ring of three molecules the cooperativity is the same for all three bonds, because each contains the same three-body energy. The small difference in the last digit comes from rounding.
+
+The binding energy $E_{\mathrm{BE}}$ is 19.891 and the sum of the MTA energies 25.672 kcal/mol. The difference of 5.781 is twice the three-body energy, which is counted three times in the sum but only once in the binding energy.
+
+\section{Limits}
+\begin{itemize}
+\item \textbf{Two hydrogen bonds between the same two molecules} cannot be separated. Both get the energy of the whole pair, which then enters the MTA sum twice. The summary prints a note.
+\item \textbf{Charge and multiplicity} are the same for every job. Clusters with ions or radicals need inputs corrected by hand; then use \key{cal}, because \key{run} writes the inputs again.
+\item \textbf{Intramolecular hydrogen bonds} are not considered.
+\item \textbf{Energies} are read for HF and DFT, double hybrids, MP2, CCSD and CCSD(T). For any other method, compare one energy in the summary with its log.
+\end{itemize}
+
+\section{Messages}
+\begin{tabularx}{\linewidth}{@{}lY@{}}
+\toprule
+\textbf{Message} & \textbf{What to do}\\
+\midrule
+\key{no hydrogen bond found} & check the thresholds, Section~\ref{sec:thresholds}\\
+\key{missing or incomplete log} & the job has not finished or has failed; look at the end of its log\\
+\key{has another geometry than} \dots & the log is of another structure; delete it, run the job again\\
+\key{was not run at} \dots & another method or basis; delete the log, run the job again\\
+\key{no energy found} & the log has no energy that the program knows\\
+\key{neigh\_H\_cutoff is shorter than} \dots & increase \key{neigh\_H\_cutoff} to at least \key{hb\_distance\_max}\\
+\key{declares} \dots\ \key{atoms but} \dots\ \key{were read} & correct the atom count in the first line of the \key{.xyz} file\\
+\key{'g16' is not on the PATH} & load Gaussian first, or use \key{gen}\\
+\bottomrule
+\end{tabularx}\smallskip
+
+\section{Citation}
+If you use iHBEQuant in published work, please cite:
+\begin{enumerate}
+\small\sloppy\setlength{\itemsep}{1pt}
+\item Ahirwar, M.~B.; Patkar, D.; Yadav, I.; Deshmukh, M.~M. Appraisal of individual hydrogen bond strengths and cooperativity in ammonia clusters via molecular tailoring approach. \textit{Phys. Chem. Chem. Phys.} \textbf{2021}, \textit{23}, 17224–17231. \href{https://doi.org/10.1039/D1CP02839A}{10.1039/D1CP02839A}
+\item Patkar, D.; Ahirwar, M.~B.; Gadre, S.~R.; Deshmukh, M.~M. Unusually large hydrogen-bond cooperativity in hydrogen fluoride clusters, (HF)\textsubscript{n}, n = 3 to 8, revealed by the molecular tailoring approach. \textit{J. Phys. Chem. A} \textbf{2021}, \textit{125}, 8836–8845. \href{https://doi.org/10.1021/acs.jpca.1c06478}{10.1021/acs.jpca.1c06478}
+\item Patkar, D.; Ahirwar, M.~B.; Shrivastava, S.~P.; Deshmukh, M.~M. Assessment of hydrogen bond strengths and cooperativity in self- and cross-associating cyclic (HF)\textsubscript{m}(H\textsubscript{2}O)\textsubscript{n} (m + n = 2 to 8) clusters. \textit{New J. Chem.} \textbf{2022}, \textit{46}, 2368–2379. \href{https://doi.org/10.1039/D1NJ05431G}{10.1039/D1NJ05431G}
+\item Patkar, D.; Ahirwar, M.~B.; Deshmukh, M.~M. Energetic ordering of hydrogen bond strengths in methanol–water clusters: insights via molecular tailoring approach. \textit{ChemPhysChem} \textbf{2022}, \textit{23}, e202200143. \href{https://doi.org/10.1002/cphc.202200143}{10.1002/cphc.202200143}
+\item Patkar, D.; Ahirwar, M.~B.; Deshmukh, M.~M. A tug of war between the self- and cross-associating hydrogen bonds in neutral ammonia–water clusters: energetic insights by molecular tailoring approach. \textit{ChemPhysChem} \textbf{2022}, \textit{23}, e202200476. \href{https://doi.org/10.1002/cphc.202200476}{10.1002/cphc.202200476}
+\item Ismail, T.~M.; Patkar, D.; Sajith, P.~K.; Deshmukh, M.~M. Interplay of hydrogen, pnicogen, and chalcogen bonding in X(H\textsubscript{2}O)\textsubscript{n=1–5} (X = NO, NO\textsuperscript{+}, and NO\textsuperscript{--}) complexes: energetics insights via molecular tailoring approach. \textit{J. Phys. Chem. A} \textbf{2023}, \textit{127}, 10360–10374. \href{https://doi.org/10.1021/acs.jpca.3c04181}{10.1021/acs.jpca.3c04181}
+\item Ismail, T.~M.; Patkar, D.; Sajith, P.~K.; Deshmukh, M.~M. Hydrogen bond strengths in microhydrated clusters of HNO and HONO: energetic insights via molecular tailoring approach. \textit{New J. Chem.} \textbf{2024}, \textit{48}, 11591–11605. \href{https://doi.org/10.1039/D4NJ02163K}{10.1039/D4NJ02163K}
+\item Patkar, D. From weak to functional: network cooperativity effects in cyclic neutral (HF)\textsubscript{m}(NH\textsubscript{3})\textsubscript{n} hydrogen-bonded clusters. \textit{Phys. Chem. Chem. Phys.} \textbf{2026}, \textit{28}, 25990–26000. \href{https://doi.org/10.1039/d6cp02870e}{10.1039/d6cp02870e}
+\item Patkar, D. How water content and branching shape the cooperativity of individual hydrogen bonds: from pure H\textsubscript{2}S to mixed H\textsubscript{2}O–H\textsubscript{2}S clusters. \textit{ChemRxiv} \textbf{2026}. (preprint) \href{https://doi.org/10.26434/chemrxiv-2025-gwdd6/v2}{10.26434/chemrxiv-2025-gwdd6/v2}
+\item Patkar, D. HF\hbdots H\textsubscript{2}S hydrogen-bonded clusters as a model for probing subtle cooperative effects. \textit{ChemRxiv} \textbf{2026}. (preprint) \href{https://doi.org/10.26434/chemrxiv.15010862/v1}{10.26434/chemrxiv.15010862/v1}
+\item Patkar, D. Donor and acceptor branching suppresses hydrogen-bond cooperativity in mixed (NH\textsubscript{3})\textsubscript{m}(H\textsubscript{2}S)\textsubscript{n} clusters. \textit{ChemRxiv} \textbf{2026}. (preprint) \href{https://doi.org/10.26434/chemrxiv.15012364/v1}{10.26434/chemrxiv.15012364/v1}
+\end{enumerate}
+\end{document}

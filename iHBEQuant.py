@@ -1,481 +1,836 @@
+#!/usr/bin/env python3
 """
-iHBEQuant.py - Individual Hydrogen Bond Energy Quantifier
-Author : Deepak Patkar
-Version: 1.2
-Usage  : python iHBEQuant.py [-c INPUT.cfg] [-v]
+iHBEQuant - Individual Hydrogen Bond Energy Quantifier
 
-File-naming convention (example prefix = F1O2):
-  Parent molecule  : F1O2/N1S2_M.xyz   F1O2/F1O2_M.gjf
-  Monomers         : F1O2/N1S2_mono_M1.gjf  ...
-  Primary frags    : F1O2/HB1_F1O2_frag_M1.gjf  HB1_F1O2_frag_M2.gjf
-  Overlap frags    : F1O2/HB1_F1O2_frag_M1M2.gjf
-  Dimer            : F1O2/HB1_F1O2_dimer_M1M2.gjf
-  Summary          : F1O2/F1O2_summary.txt  (includeing coordinates)
+Estimates the energy of each hydrogen bond in a molecular cluster with the
+molecular tailoring approach (MTA). For a hydrogen bond between monomers
+Mi and Mj of a cluster M:
 
-Energies:
-  MTA_HBn  = (E[frag_M1] + E[frag_M2] - E[frag_M1M2]) - E[parent_M]   (x 627.51)
-  Dimer_HBn= (E[mono_M1] + E[mono_M2] - E[dimer_M1M2])                 (x 627.51)
-  Coop_HBn = MTA_HBn - Dimer_HBn   #where n is HB index i.e., HB1, HB2, HB3...etc
+    E(MTA)   = E(Fi) + E(Fj) - E(Fij) - E(M)
+    E(dimer) = E(Mi) + E(Mj) - E(MiMj)
+    E(coop)  = E(MTA) - E(dimer)
+
+Fi is the cluster without Mi, and Fij the cluster without Mi and Mj. All
+structures are kept at the cluster geometry. The energies are taken from
+Gaussian 16 single-point calculations.
+
+Usage: python iHBEQuant.py [-c INPUT.cfg] [-v]
 """
-import os, sys, math, shutil, configparser, argparse, re, subprocess
+
+import argparse
+import configparser
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from typing import List, NamedTuple, Optional
 
-G16    = "g16"
-H2KCAL = 627.5094740631
-COV_R  = {"H":0.23,"C":0.77,"N":0.75,"O":0.70,"F":0.71,
-           "S":1.05,"P":1.06,"CL":0.99,"SI":1.11,"DEFAULT":0.90}
-HB_MTA = {"N","O","F","CL","S"}
+__author__ = "Deepak Patkar"
+__version__ = "2.0"
+
+G16 = "g16"
+FORMCHK = "formchk"
+HARTREE_TO_KCAL = 627.5094740631
+
+# Covalent radii in Angstrom.
+COVALENT_RADII = {
+    "H": 0.23, "C": 0.77, "N": 0.75, "O": 0.70, "F": 0.71,
+    "SI": 1.11, "P": 1.06, "S": 1.05, "CL": 0.99,
+}
+DEFAULT_RADIUS = 0.90
+
+# Element symbols in order of atomic number.
+ELEMENTS = """
+H HE LI BE B C N O F NE NA MG AL SI P S CL AR K CA SC TI V CR MN FE CO NI CU ZN
+GA GE AS SE BR KR RB SR Y ZR NB MO TC RU RH PD AG CD IN SN SB TE I XE CS BA LA CE
+PR ND PM SM EU GD TB DY HO ER TM YB LU HF TA W RE OS IR PT AU HG TL PB BI PO AT RN
+FR RA AC TH PA U NP PU AM CM BK CF ES FM MD NO LR RF DB SG BH HS MT DS RG CN NH FL
+MC LV TS OG
+""".split()
+
+# Largest shift of a coordinate, in Angstrom, that still counts as the same geometry.
+GEOMETRY_TOLERANCE = 0.001
+
+RUN_MODES = {
+    "gen": "generate", "generate": "generate",
+    "run": "run", "submit": "run",
+    "cal": "calc", "calc": "calc",
+}
 
 LOGO = r"""
-╔═══════════════════════════════════════════════════════════════════════════════════════╗
-║                                                                                       ║
-║        _   ____  ____  ______   ________    ___                              _        ║
-║       (_) |_   ||   _||_   _ \ |_   __  | .'   `.                           / |_      ║
-║       __    | |__| |    | |_) |  | |_ \_|/  .-.  \  __   _   ,--.   _ .--. `| |-'     ║
-║      [  |   |  __  |    |  __'.  |  _| _ | |   | | [  | | | `'_\ : [ `.-. | | |       ║
-║       | |  _| |  | |_  _| |__) |_| |__/ |\  `-'  \_ | \_/ |,// | |, | | | | | |,      ║
-║      [___]|____||____||_______/|________| `.___.\__|'.__.'_/\'-;__/[___||__]\__/      ║
-║                                                                                       ║
-║      iHBEQuant : Individual Hydrogen Bond Energy Quantifier | version 1.2             ║
-║      Author    : Deepak Patkar                              | last update 2026        ║
-╠═══════════════════════════════════════════════════════════════════════════════════════╣
-║  Cite us:                                                                             ║
-║  1. Patkar D; Ahirwar MB; Deshmukh MM ChemPhysChem 2022, 23, e202200476.              ║
-║  2. Patkar D; Ahirwar MB; Deshmukh MM ChemPhysChem 2022, 23, e202200143.              ║
-║  3. Patkar D; Ahirwar MB; Deshmukh MM New J. Chem. 2022, 46, 2368–2379.               ║
-╚═══════════════════════════════════════════════════════════════════════════════════════╝
-"""
++---------------------------------------------------------------------------------------+
+|                                                                                       |
+|        _   ____  ____  ______   ________    ___                              _        |
+|       (_) |_   ||   _||_   _ \ |_   __  | .'   `.                           / |_      |
+|       __    | |__| |    | |_) |  | |_ \_|/  .-.  \  __   _   ,--.   _ .--. `| |-'     |
+|      [  |   |  __  |    |  __'.  |  _| _ | |   | | [  | | | `'_\ : [ `.-. | | |       |
+|       | |  _| |  | |_  _| |__) |_| |__/ |\  `-'  \_ | \_/ |,// | |, | | | | | |,      |
+|      [___]|____||____||_______/|________| `.___.\__|'.__.'_/\'-;__/[___||__]\__/      |
+|                                                                                       |
+|      iHBEQuant : Individual Hydrogen Bond Energy Quantifier | %-24s|
+|      Author    : Deepak Patkar                              | last update 2026        |
++---------------------------------------------------------------------------------------+
+|  Cite us:                                                                             |
+|  1. Ahirwar MB; Patkar D; Yadav I; Deshmukh MM PCCP 2021, 23, 17224-17231.            |
+|  2. Patkar D; Ahirwar MB; Gadre SR; Deshmukh MM JPCA 2021, 125, 8836-8845.            |
+|  3. Patkar D; Ahirwar MB; Shrivastava SP; Deshmukh MM NJC 2022, 46, 2368-2379.        |
+|  4. Patkar D; Ahirwar MB; Deshmukh MM ChemPhysChem 2022, 23, e202200143.              |
+|  5. Patkar D; Ahirwar MB; Deshmukh MM ChemPhysChem 2022, 23, e202200476.              |
+|  6. Ismail TM; Patkar D; Sajith PK; Deshmukh MM JPCA 2023, 127, 10360-10374.          |
+|  7. Ismail TM; Patkar D; Sajith PK; Deshmukh MM NJC 2024, 48, 11591-11605.            |
+|  8. Patkar D PCCP 2026, 28, 25990-26000.                                              |
+|  Titles, DOIs and preprints: see README.md                                            |
++---------------------------------------------------------------------------------------+
+""" % ("version " + __version__)
 
-# ── config ────────────────────────────────────────────────────────────────────
-def load_cfg(path):
-    if not os.path.isfile(path): sys.exit(f"ERROR: config '{path}' not found.")
-    clean = []
-    for l in open(path, encoding="latin-1"):
-        l = re.sub(r'\s*#.*', '', l).rstrip()
-        if not l.strip(): continue
-        if l.strip().startswith("[") or "=" in l:
-            if l.strip().startswith("[") and clean and clean[-1] != "": clean.append("")
-            clean.append(l)
-    c = configparser.ConfigParser(); c.read_string("\n".join(clean))
-    MODE = {"gen":"generate","generate":"generate","run":"run","submit":"run",
-            "cal":"calc","calc":"calc"}
-    xyz_raw = c.get("SYSTEM","xyz_file").strip()
-    return {
-        "xyz_list" : [x.strip() for x in xyz_raw.split() if x.strip().endswith(".xyz")],
-        "nproc"    : c.getint("SYSTEM","nproc",              fallback=8),
-        "mem"      : c.get("SYSTEM","mem",                   fallback="4GB").strip(),
-        "method"   : c.get("THEORY","method",                fallback="B3LYP").strip(),
-        "basis"    : c.get("THEORY","basis",                 fallback="6-311+G(d,p)").strip(),
-        "keywords" : c.get("THEORY","keywords",              fallback="").strip(),
-        "charge"   : c.getint("THEORY","charge",             fallback=0),
-        "mult"     : c.getint("THEORY","multiplicity",       fallback=1),
-        "d_min"    : c.getfloat("THRESHOLDS","hb_min_dist",  fallback=1.2),
-        "d_max"    : c.getfloat("THRESHOLDS","hb_max_dist",  fallback=2.5),
-        "a_min"    : c.getfloat("THRESHOLDS","hb_min_angle", fallback=100.0),
-        "a_max"    : c.getfloat("THRESHOLDS","hb_max_angle", fallback=180.0),
-        "nb_th"    : c.getfloat("THRESHOLDS","neighbor_th",  fallback=2.5),
-        "mode"     : MODE.get(c.get("RUN","mode",fallback="gen").strip().lower(),"generate"),
-    }
 
-# ── geometry ──────────────────────────────────────────────────────────────────
-def load_xyz(path):
-    raw = open(path).readlines()
-    def _parse(lines):
-        out = []
-        for l in lines:
-            p = l.split()
-            if len(p) < 4 or p[0].lstrip("+-").replace(".","").isdigit(): continue
-            try: x,y,z = float(p[1]),float(p[2]),float(p[3])
-            except ValueError: continue
-            out.append({"s":p[0],"x":x,"y":y,"z":z,
-                        "gjf":f"{p[0]:<4}{x:>14.8f}{y:>14.8f}{z:>14.8f}\n"})
-        return out
+class InputError(Exception):
+    """A problem with the configuration, geometry or environment."""
+
+
+class Config(NamedTuple):
+    xyz_files: List[str]
+    nproc: int
+    mem: str
+    fchk_all: bool
+    method: str
+    basis: str
+    keywords: str
+    freq: bool
+    charge: int
+    mult: int
+    cov_tol: float
+    acceptors: frozenset
+    donors: frozenset
+    neigh_cutoff: float
+    d_min: float
+    d_max: float
+    a_min: float
+    a_max: float
+    mode: str
+    njob: int
+
+    @property
+    def level(self):
+        return f"{self.method}/{self.basis}"
+
+
+class Atom(NamedTuple):
+    symbol: str
+    x: float
+    y: float
+    z: float
+
+    @property
+    def element(self):
+        return self.symbol.upper()
+
+    def __str__(self):
+        return f"{self.symbol:<4}{self.x:>14.8f}{self.y:>14.8f}{self.z:>14.8f}"
+
+
+class HBond(NamedTuple):
+    """D-H...A contact. Atoms and monomers are zero-based indices."""
+    donor: int
+    hydrogen: int
+    acceptor: int
+    donor_mono: int
+    acceptor_mono: int
+    r_dh: float
+    r_ha: float
+    r_da: float
+    angle: float
+
+    @property
+    def pair(self):
+        return tuple(sorted((self.donor_mono, self.acceptor_mono)))
+
+
+class Job(NamedTuple):
+    """One Gaussian single point, built from a subset of the cluster atoms."""
+    gjf: str
+    atoms: List[int]
+    title: str
+    freq: bool = False
+
+    @property
+    def log(self):
+        return os.path.splitext(self.gjf)[0] + ".log"
+
+
+class Result(NamedTuple):
+    energy: Optional[float] = None   # Hartree
+    dipole: Optional[float] = None   # Debye
+    same_geometry: bool = True
+
+
+class HBEnergy(NamedTuple):
+    """Hydrogen bond energies in kcal/mol; None while a job is pending."""
+    mta: Optional[float]
+    dimer: Optional[float]
+    coop: Optional[float]
+
+
+def warn(message):
+    print(f"  WARNING: {message}")
+
+
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+def load_config(path):
+    """Read INPUT.cfg. The threshold names used before v1.5 still work."""
+    if not os.path.isfile(path):
+        raise InputError(f"config '{path}' not found.")
+
+    with open(path, encoding="latin-1") as f:
+        text = re.sub(r"[ \t]*#.*", "", f.read())
+
+    # A bracketed file list may span lines, which configparser cannot read
+    # when the closing bracket is not indented.
+    text = re.sub(r"^(xyz_file\s*=\s*)\[([^\]]*)\]",
+                  lambda m: m.group(1) + " ".join(m.group(2).split()),
+                  text, flags=re.MULTILINE)
+
+    parser = configparser.ConfigParser(interpolation=None)
     try:
-        n = int(raw[0].strip()); return _parse(raw[2:2+n])
-    except (ValueError, IndexError): return _parse(raw)
+        parser.read_string(text, source=path)
+        cfg = _build_config(parser)
+    except (configparser.Error, ValueError) as err:
+        raise InputError(f"cannot read '{path}': {err}")
 
-def dist(a,b):    return math.sqrt((a["x"]-b["x"])**2+(a["y"]-b["y"])**2+(a["z"]-b["z"])**2)
-def lbl(i,atoms): return f"{atoms[i]['s']}{i+1}"
-def mono_label(mi,monomers,atoms): return "-".join(lbl(a,atoms) for a in monomers[mi])
+    if not cfg.xyz_files:
+        raise InputError(f"no .xyz file given for xyz_file in '{path}'.")
+    if cfg.nproc < 1 or cfg.njob < 1:
+        raise InputError("nproc and njob must be at least 1.")
+    if cfg.d_min >= cfg.d_max or cfg.a_min >= cfg.a_max:
+        raise InputError("hb_distance_min/hb_angle_min must be smaller than "
+                         "hb_distance_max/hb_angle_max.")
+    if cfg.neigh_cutoff < cfg.d_max:
+        warn(f"neigh_H_cutoff ({cfg.neigh_cutoff}) is shorter than "
+             f"hb_distance_max ({cfg.d_max}); longer contacts are ignored.")
+    return cfg
 
-def bonded(a,b,tol=0.5):
-    r = COV_R.get(a["s"].upper(),COV_R["DEFAULT"]) + COV_R.get(b["s"].upper(),COV_R["DEFAULT"])
-    return abs(dist(a,b)-r) <= tol
 
-def hb_angle(donor,h,acc):
-    def v(o,t): return [t["x"]-o["x"],t["y"]-o["y"],t["z"]-o["z"]]
-    v1,v2 = v(h,donor),v(h,acc)
-    dot = sum(i*j for i,j in zip(v1,v2))
-    nm  = lambda u: math.sqrt(sum(i*i for i in u))
-    return math.degrees(math.acos(max(-1.0,min(1.0,dot/(nm(v1)*nm(v2)+1e-12)))))
+def _build_config(parser):
+    def threshold(name, old_name, default):
+        for key in (name, old_name):
+            value = parser.getfloat("THRESHOLDS", key, fallback=None)
+            if value is not None:
+                return value
+        return default
 
-def find_monomers(atoms):
-    visited,monomers = set(),[]
-    def fill(start):
-        stack,m = [start],[]
+    def elements(key, default):
+        value = parser.get("THRESHOLDS", key, fallback=default)
+        return frozenset(value.upper().replace(",", " ").split())
+
+    def yes(section, key):
+        return parser.get(section, key, fallback="N").strip().upper() == "Y"
+
+    mode = parser.get("RUN", "mode", fallback="gen").strip().lower()
+    if mode not in RUN_MODES:
+        raise ValueError(f"mode must be gen, run or cal, not '{mode}'")
+
+    names = parser.get("SYSTEM", "xyz_file", fallback="")
+    return Config(
+        xyz_files=[n for n in re.split(r"[\s,]+", names) if n.endswith(".xyz")],
+        nproc=parser.getint("SYSTEM", "nproc", fallback=8),
+        mem=parser.get("SYSTEM", "mem", fallback="4GB"),
+        fchk_all=yes("SYSTEM", "chk"),
+        method=parser.get("THEORY", "method", fallback="B3LYP"),
+        basis=parser.get("THEORY", "basis", fallback="6-311+G(d,p)"),
+        keywords=parser.get("THEORY", "keywords", fallback=""),
+        freq=yes("THEORY", "frq"),
+        charge=parser.getint("THEORY", "charge", fallback=0),
+        mult=parser.getint("THEORY", "multiplicity", fallback=1),
+        cov_tol=threshold("covtol_cutoff", "cov_tol", 0.5),
+        acceptors=elements("HB_acceptor", "F,O,N,S"),
+        donors=elements("HB_donor", "F,O,N,S,C,Cl"),
+        neigh_cutoff=parser.getfloat("THRESHOLDS", "neigh_H_cutoff", fallback=2.5),
+        d_min=threshold("hb_distance_min", "hb_min_dist", 1.2),
+        d_max=threshold("hb_distance_max", "hb_max_dist", 2.5),
+        a_min=threshold("hb_angle_min", "hb_min_angle", 100.0),
+        a_max=threshold("hb_angle_max", "hb_max_angle", 180.0),
+        mode=RUN_MODES[mode],
+        njob=parser.getint("RUN", "njob", fallback=1),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Geometry
+# ---------------------------------------------------------------------------
+
+def read_xyz(path):
+    """Read an .xyz file, with or without the atom count and title lines."""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        lines = f.read().splitlines()
+
+    count = None
+    if lines and lines[0].strip().isdigit():
+        count = int(lines[0])
+        lines = lines[2:2 + count]
+
+    atoms = []
+    for line in lines:
+        fields = line.split()
+        try:
+            x, y, z = (float(v) for v in fields[1:4])
+        except ValueError:
+            continue
+        if not fields[0].isalpha():
+            raise InputError(f"'{fields[0]}' in '{path}' is not an element symbol.")
+        atoms.append(Atom(fields[0], x, y, z))
+
+    if not atoms:
+        raise InputError(f"no atoms found in '{path}'.")
+    if count is not None and len(atoms) != count:
+        raise InputError(f"'{path}' declares {count} atoms but {len(atoms)} were read.")
+    return atoms
+
+
+def distance(a, b):
+    return math.sqrt((a.x - b.x)**2 + (a.y - b.y)**2 + (a.z - b.z)**2)
+
+
+def dha_angle(donor, hydrogen, acceptor):
+    """D-H...A angle in degrees."""
+    u = (donor.x - hydrogen.x, donor.y - hydrogen.y, donor.z - hydrogen.z)
+    v = (acceptor.x - hydrogen.x, acceptor.y - hydrogen.y, acceptor.z - hydrogen.z)
+    dot = sum(p * q for p, q in zip(u, v))
+    cosine = dot / (distance(donor, hydrogen) * distance(acceptor, hydrogen))
+    return math.degrees(math.acos(max(-1.0, min(1.0, cosine))))
+
+
+def bonded(a, b, cov_tol):
+    r_cov = (COVALENT_RADII.get(a.element, DEFAULT_RADIUS)
+             + COVALENT_RADII.get(b.element, DEFAULT_RADIUS))
+    return abs(distance(a, b) - r_cov) <= cov_tol
+
+
+def find_monomers(atoms, cov_tol):
+    """Group atoms into covalently connected monomers."""
+    unassigned = set(range(len(atoms)))
+    monomers = []
+    while unassigned:
+        first = min(unassigned)
+        unassigned.remove(first)
+        stack, members = [first], []
         while stack:
             i = stack.pop()
-            if i in visited: continue
-            visited.add(i); m.append(i)
-            for j in range(len(atoms)):
-                if j not in visited and bonded(atoms[i],atoms[j]): stack.append(j)
-        return m
-    for i in range(len(atoms)):
-        if i not in visited: monomers.append(fill(i))
+            members.append(i)
+            neighbours = [j for j in unassigned if bonded(atoms[i], atoms[j], cov_tol)]
+            unassigned.difference_update(neighbours)
+            stack.extend(neighbours)
+        monomers.append(sorted(members))
     return monomers
 
-def find_hbonds(atoms,monomers,cfg):
-    mono_of = {a:mi for mi,m in enumerate(monomers) for a in m}
-    hbonds  = []
-    for hi in range(len(atoms)):
-        if atoms[hi]["s"].upper() != "H": continue
-        donor = next((d for d in range(len(atoms))
-                      if d!=hi and atoms[d]["s"].upper()!="H" and bonded(atoms[hi],atoms[d])),None)
-        if donor is None: continue
-        for ai in range(len(atoms)):
-            if ai in (hi,donor) or atoms[ai]["s"].upper() not in HB_MTA: continue
-            if mono_of[ai] == mono_of[hi]: continue
-            dha = dist(atoms[hi],atoms[ai])
-            if not (cfg["d_min"] < dha < cfg["d_max"]): continue
-            ang = hb_angle(atoms[donor],atoms[hi],atoms[ai])
-            if not (cfg["a_min"] <= ang <= cfg["a_max"]): continue
-            hbonds.append({"di":donor,"hi":hi,"ai":ai,"dm":mono_of[donor],"am":mono_of[ai],
-                           "dh_dist":round(dist(atoms[donor],atoms[hi]),3),
-                           "ha_dist":round(dha,3),"angle":round(ang,3),
-                           "da_dist":round(dist(atoms[donor],atoms[ai]),3)})
+
+def find_hbonds(atoms, monomers, cfg):
+    """Find all intermolecular D-H...A contacts that meet the thresholds."""
+    owner = {i: m for m, members in enumerate(monomers) for i in members}
+    hbonds = []
+    for h, hydrogen in enumerate(atoms):
+        if hydrogen.element != "H":
+            continue
+        d = next((i for i, atom in enumerate(atoms)
+                  if atom.element != "H" and atom.element in cfg.donors
+                  and bonded(hydrogen, atom, cfg.cov_tol)), None)
+        if d is None:
+            continue
+
+        for a, acceptor in enumerate(atoms):
+            if acceptor.element not in cfg.acceptors or owner[a] == owner[h]:
+                continue
+            r_ha = distance(hydrogen, acceptor)
+            if r_ha > cfg.neigh_cutoff or not cfg.d_min < r_ha < cfg.d_max:
+                continue
+            angle = dha_angle(atoms[d], hydrogen, acceptor)
+            if not cfg.a_min <= angle <= cfg.a_max:
+                continue
+            hbonds.append(HBond(
+                d, h, a, owner[d], owner[a],
+                r_dh=round(distance(atoms[d], hydrogen), 3),
+                r_ha=round(r_ha, 3),
+                r_da=round(distance(atoms[d], acceptor), 3),
+                angle=round(angle, 3)))
     return hbonds
 
-# ── gaussian ──────────────────────────────────────────────────────────────────
-def route_line(cfg):
-    """Build the Gaussian route line, appending keywords if provided."""
-    kw = f" {cfg['keywords'].strip()}" if cfg.get("keywords","").strip() else ""
-    return f"#P {cfg['method']}/{cfg['basis']} SP nosymm{kw}"
 
-def write_gjf(path,idx,atoms,cfg,title):
-    with open(path,"w",encoding="utf-8") as f:
-        f.write(f"%chk={os.path.splitext(path)[0]}.chk\n"
-                f"%nproc={cfg['nproc']}\n%mem={cfg['mem']}\n")
-        f.write(f"{route_line(cfg)}\n\n{title}\n\n{cfg['charge']} {cfg['mult']}\n")
-        for i in idx: f.write(atoms[i]["gjf"])
-        f.write("\n\n")
+class Cluster:
+    """A cluster with its atoms ordered monomer by monomer.
 
-def log_path(gjf):   return gjf.replace(".gjf",".log")
-def normal_end(log): return os.path.isfile(log) and any("Normal termination" in l for l in open(log))
-
-def run_g16(gjf):
-    if normal_end(log_path(gjf)): return
-    print(f"  Running g16: {os.path.basename(gjf)}")
-    ret = subprocess.run([G16,gjf],capture_output=False)
-    if ret.returncode != 0: print(f"  WARNING: g16 non-zero exit for {gjf}")
-
-def parse_energy(log):
-    e = None
-    for l in open(log):
-        if "SCF Done"  in l: e = float(l.split()[4])
-        if "EUMP2"     in l: e = float(l.split()[5].replace("D","E"))
-        if "E(Corr)="  in l: e = float(l.split()[4])
-        if "CCSD(T)= " in l: e = float(l.split()[1].replace("D","E"))
-    return e
-
-def get_energy(gjf,mode):
-    if mode == "generate": return None
-    if mode == "run": run_g16(gjf)
-    lp = log_path(gjf)
-    if normal_end(lp): return parse_energy(lp)
-    print(f"  WARNING: abnormal/missing log - {gjf}"); return None
-
-# ── naming helpers ─────────────────────────────────────────────────────────────
-def parent_gjf(out_dir,prefix):
-    """N1S2/N1S2_M.gjf"""
-    return f"{out_dir}/{prefix}_M.gjf"
-
-def mono_gjf(out_dir,prefix,mi):
-    """N1S2/N1S2_mono_M1.gjf  (mi is 0-based)"""
-    return f"{out_dir}/{prefix}_mono_M{mi+1}.gjf"
-
-def frag_gjf(out_dir,prefix,n,dm,am,kind):
+    This is the atom order of the Gaussian inputs, so the labels in the
+    summary (N3, H4, ...) match the atom numbers in the .gjf files.
     """
-    kind='donor'   -> HB1_N1S2_frag_M{dm+1}.gjf    (primary fragment: donor side)
-    kind='acceptor'-> HB1_N1S2_frag_M{am+1}.gjf    (primary fragment: acceptor side)
-    kind='overlap' -> HB1_N1S2_frag_M{dm+1}M{am+1}.gjf  (overlap fragment)
-    """
-    tag = f"HB{n}_{prefix}"
-    if   kind == "donor":    return f"{out_dir}/{tag}_frag_M{dm+1}.gjf"
-    elif kind == "acceptor": return f"{out_dir}/{tag}_frag_M{am+1}.gjf"
-    elif kind == "overlap":  return f"{out_dir}/{tag}_frag_M{dm+1}M{am+1}.gjf"
 
-def dimer_gjf(out_dir,prefix,n,dm,am):
-    """HB1_N1S2_dimer_M1M2.gjf"""
-    return f"{out_dir}/HB{n}_{prefix}_dimer_M{dm+1}M{am+1}.gjf"
+    def __init__(self, atoms, cfg):
+        monomers = find_monomers(atoms, cfg.cov_tol)
+        hbonds = find_hbonds(atoms, monomers, cfg)
 
-# ── fragments & energies ──────────────────────────────────────────────────────
-def build_fragments(hb,n,monomers,atoms,cfg,out_dir,prefix):
-    dm,am = hb["dm"],hb["am"]
-    d_lbl,a_lbl = mono_label(dm,monomers,atoms),mono_label(am,monomers,atoms)
-    all_i  = [i for m in monomers for i in m]
-    # primary fragments: cluster minus one monomer
-    frag_d_idx = [i for mi,m in enumerate(monomers) for i in m if mi!=dm]   # remove donor
-    frag_a_idx = [i for mi,m in enumerate(monomers) for i in m if mi!=am]   # remove acceptor
-    # overlap fragment: cluster minus both donor & acceptor
-    frag_da_idx= [i for mi,m in enumerate(monomers) for i in m if mi not in (dm,am)]
-    # dimer: only the donor-acceptor pair
-    dimer_idx  = monomers[dm]+monomers[am]
+        order = [i for members in monomers for i in members]
+        new_index = {old: new for new, old in enumerate(order)}
+        self.atoms = [atoms[i] for i in order]
+        self.monomers = [[new_index[i] for i in members] for members in monomers]
+        self.hbonds = [hb._replace(donor=new_index[hb.donor],
+                                   hydrogen=new_index[hb.hydrogen],
+                                   acceptor=new_index[hb.acceptor])
+                       for hb in hbonds]
 
-    p_gjf  = parent_gjf(out_dir,prefix)
-    fd_gjf = frag_gjf(out_dir,prefix,n,dm,am,"donor")
-    fa_gjf = frag_gjf(out_dir,prefix,n,dm,am,"acceptor")
-    fo_gjf = frag_gjf(out_dir,prefix,n,dm,am,"overlap")
-    di_gjf = dimer_gjf(out_dir,prefix,n,dm,am)
+    def label(self, i):
+        return f"{self.atoms[i].symbol}{i + 1}"
 
-    # parent molecule written once (reused across HBs)
-    if not os.path.isfile(p_gjf):
-        write_gjf(p_gjf, all_i, atoms, cfg,
-                  f"{prefix} parent molecule | {len(atoms)} atoms {len(monomers)} monomers")
+    def monomer_label(self, m, sep="-"):
+        return sep.join(self.label(i) for i in self.monomers[m])
 
-    write_gjf(fd_gjf, frag_d_idx, atoms, cfg,
-              f"HB{n} primary frag (donor side) | removed acceptor M{am+1}={a_lbl}")
-    write_gjf(fa_gjf, frag_a_idx, atoms, cfg,
-              f"HB{n} primary frag (acceptor side) | removed donor M{dm+1}={d_lbl}")
-    write_gjf(fo_gjf, frag_da_idx, atoms, cfg,
-              f"HB{n} overlap frag | removed D={d_lbl} A={a_lbl}")
-    write_gjf(di_gjf, dimer_idx, atoms, cfg,
-              f"HB{n} dimer M{dm+1}M{am+1} | D={d_lbl} + A={a_lbl}")
+    def hbond_label(self, hb):
+        return (f"{self.label(hb.donor)}-{self.label(hb.hydrogen)}"
+                f"...{self.label(hb.acceptor)}")
 
-    return {"parent":p_gjf,"frag_d":fd_gjf,"frag_a":fa_gjf,
-            "frag_da":fo_gjf,"dimer":di_gjf,
-            # monomer keys filled by caller
-            "mono_d":mono_gjf(out_dir,prefix,dm),
-            "mono_a":mono_gjf(out_dir,prefix,am)}
+    def without(self, *removed):
+        """Atoms left after removing the given monomers."""
+        return [i for m, members in enumerate(self.monomers)
+                if m not in removed for i in members]
 
-def compute_energies(files,mode):
-    """
-    MTA_HBn  = ( E[frag_d] + E[frag_a] - E[frag_da] ) - E[parent]   × 627.51
-    Dimer_HBn= ( E[mono_d] + E[mono_a] - E[dimer]   )               × 627.51
-    Coop_HBn = MTA_HBn - Dimer_HBn
-    """
-    e = {k: get_energy(p,mode) for k,p in files.items()}
-    res = {"hbe":None,"dimer":None,"coop":None}
-    if mode == "generate": return res,e
-    need = ["parent","frag_d","frag_a","frag_da","dimer","mono_d","mono_a"]
-    if any(e.get(k) is None for k in need): return res,e
-    mta_h   = (e["frag_d"] + e["frag_a"] - e["frag_da"]) - e["parent"]
-    dimer_h = (e["mono_d"] + e["mono_a"] - e["dimer"])
-    res["hbe"]   = round(mta_h  * H2KCAL, 3)
-    res["dimer"] = round(dimer_h* H2KCAL, 3)
-    res["coop"]  = round((mta_h - dimer_h) * H2KCAL, 3)
-    return res,e
+    def pairs(self):
+        """Hydrogen-bonded monomer pairs, in order of appearance."""
+        return list(dict.fromkeys(hb.pair for hb in self.hbonds))
 
-def monomer_energies(atoms,monomers,cfg,out_dir,prefix,mode):
-    mono_e = []
-    for mi,m in enumerate(monomers):
-        gjf = mono_gjf(out_dir,prefix,mi)
-        write_gjf(gjf,m,atoms,cfg,
-                  f"{prefix} monomer M{mi+1} | {mono_label(mi,monomers,atoms)}")
-        mono_e.append(get_energy(gjf,mode))
-    return mono_e
 
-def cross_validate(records):
-    vals = [r["raw"].get("parent") for r in records if r["raw"].get("parent")]
-    if len(set(vals)) > 1:
-        print("  CROSS-VAL WARNING: parent energy differs across HBs - check logs!")
+# ---------------------------------------------------------------------------
+# Gaussian jobs
+# ---------------------------------------------------------------------------
 
-# ── output ────────────────────────────────────────────────────────────────────
-def fmt(v,dec=3): return f"{v:.{dec}f}" if v is not None else "pending"
+def pair_name(kind, pair):
+    return f"{kind}_M{pair[0] + 1}M{pair[1] + 1}"
 
-def xyz_block_str(title,idx,atoms):
-    """Return an XYZ-formatted block as a string."""
-    lines = [str(len(idx)), title]
-    for i in idx:
-        a = atoms[i]
-        lines.append(f"{a['s']:<4}{a['x']:>14.8f}{a['y']:>14.8f}{a['z']:>14.8f}")
-    lines.append("")
-    return "\n".join(lines)
 
-def write_summary(path,records,atoms,monomers,mono_e,cluster_e,cfg,xyz,mode,run_time,prefix,out_dir):
-    n_hb,n_mono = len(records),len(monomers)
-    T = "-"*95
+def plan_jobs(cluster, prefix, out_dir, freq):
+    """Return the single points needed for all hydrogen bonds, keyed by name."""
+    jobs = {}
 
-    # binding energy block
-    if None not in [cluster_e]+mono_e and mode in ("run","calc"):
-        be_kcal = (cluster_e-sum(mono_e))*H2KCAL; avg_be = be_kcal/n_hb if n_hb else None
-    else: be_kcal = avg_be = None
-    hbe_vals  = [r["res"]["hbe"] for r in records if r["res"]["hbe"] is not None]
-    sum_hbe   = round(sum(hbe_vals),3) if hbe_vals else None
-    if None not in (be_kcal,sum_hbe):
-        total_err  = round(abs(abs(be_kcal)-sum_hbe),3)
-        per_hb_err = round(total_err/n_hb,3) if n_hb else None
-    else: total_err = per_hb_err = None
+    def add(name, atoms, title, freq=False):
+        jobs[name] = Job(f"{out_dir}/{prefix}_{name}.gjf", atoms,
+                         f"{prefix} {title}", freq)
 
-    lvl = f"{cfg['method']}/{cfg['basis']}"
-    kw_str = cfg.get("keywords","").strip()
-    if kw_str: lvl = f"{lvl}  {kw_str}"
-    avg_mta = round(sum_hbe/n_hb,3) if (sum_hbe is not None and n_hb) else None
+    n_mono = len(cluster.monomers)
+    add("M", cluster.without(),
+        f"parent molecule | {len(cluster.atoms)} atoms {n_mono} monomers", freq)
+    for m, members in enumerate(cluster.monomers):
+        add(f"mono_M{m + 1}", members,
+            f"monomer M{m + 1} | {cluster.monomer_label(m)}")
+    for m in range(n_mono):
+        add(f"frag_M{m + 1}", cluster.without(m),
+            f"primary frag | removed M{m + 1} ({cluster.monomer_label(m)})")
+    for i, j in cluster.pairs():
+        overlap = cluster.without(i, j)
+        if overlap:  # empty when the cluster is itself a dimer
+            add(pair_name("frag", (i, j)), overlap,
+                f"overlap frag | removed M{i + 1} and M{j + 1}")
+        add(pair_name("dimer", (i, j)), cluster.monomers[i] + cluster.monomers[j],
+            f"dimer M{i + 1}M{j + 1}")
+    return jobs
 
-    def hrow(ll, lv, rl="", rv=""):
-        cell  = f"  {ll:<18}: {str(lv)}"
-        left  = f"{cell:<56}"
-        if not rl:   right = ""
-        elif not rv: right = f"  {rl}"          # comment line — no colon
-        else:        right = f"  {rl:<20}: {rv}"
-        return left + right
 
-    lines = [LOGO,
-        hrow("Run Time",        run_time,        "No. of monomers", n_mono),
-        hrow("File",            xyz,             "No. of HB",       n_hb),
-        hrow("Mode",            mode,            "Binding energy",  fmt(abs(be_kcal) if be_kcal is not None else None)),
-        hrow("Level of Theory", lvl,             "Avg per HB",      fmt(abs(avg_be)  if avg_be  is not None else None)),
-        hrow("hb_min_dist",     cfg["d_min"],    "MTA_HBEs Sum",    fmt(sum_hbe)),
-        hrow("hb_max_dist",     cfg["d_max"],    "Avg per MTA_HB",  fmt(avg_mta)),
-        hrow("hb_min_angle",    cfg["a_min"],    "Total MTA error", fmt(total_err)),
-        hrow("hb_max_angle",    cfg["a_max"],    "Per-HB error",    fmt(per_hb_err)),
-        hrow("neighbor_th",     cfg["nb_th"],    "# All energies in kcal/mol", ""),
-        ""]
-
-    # HB table
-    W   = [5,18,10,10,10,11,15,15,15]
-    SEP = "+"+"+" .join("-"*w for w in W)+"+"
-    HDR = (f"|{'HB#':^{W[0]}}|{'D-H...A':^{W[1]}}|{'D-H(A)':^{W[2]}}"
-           f"|{'H...A(A)':^{W[3]}}|{'A...D(A)':^{W[4]}}|{'Angle(deg)':^{W[5]}}"
-           f"|{'MTA_HBE':^{W[6]}}|{'Dimer':^{W[7]}}|{'Coop':^{W[8]}}|")
-    lines += [SEP,HDR,SEP]
-    for r in records:
-        hb,res = r["hb"],r["res"]
-        label  = f"{lbl(hb['di'],atoms)}-{lbl(hb['hi'],atoms)}...{lbl(hb['ai'],atoms)}"
-        lines.append(f"|{r['n']:^{W[0]}}|{label:^{W[1]}}|{fmt(hb['dh_dist']):^{W[2]}}"
-                     f"|{fmt(hb['ha_dist']):^{W[3]}}|{fmt(hb['da_dist']):^{W[4]}}|{fmt(hb['angle']):^{W[5]}}"
-                     f"|{fmt(res['hbe']):^{W[6]}}|{fmt(res['dimer']):^{W[7]}}|{fmt(res['coop']):^{W[8]}}|")
-    lines += [SEP,""]
-
-    # calculation details
-    lines += ["  CALCULATION DETAILS","",
-              f"  {xyz:<24} No of Atoms: {len(atoms):<8} No of Monomers: {n_mono:<8} HB detected: {n_hb}",""]
-
-    for r in records:
-        hb,res,raw = r["hb"],r["res"],r["raw"]
-        dm,am = hb["dm"],hb["am"]
-        tag   = f"HB{r['n']}"
-        label = f"{lbl(hb['di'],atoms)}-{lbl(hb['hi'],atoms)}...{lbl(hb['ai'],atoms)}"
-        lines += [f"  {tag}: {label}",T]
-        # two-column energy table: label + value only, no filenames
-        def erow(ll, lv, rl=None, rv=None):
-            left  = f"    {ll:<12}  {fmt(lv,6)}"
-            right = f"    {rl:<12}  {fmt(rv,6)}" if rl else "                              # Hartree"
-            lines.append(f"{left:<42}{right}")
-        erow("parent_M",   raw.get("parent"),  "dimer_M1M2", raw.get("dimer"))
-        erow(f"frag_M{dm+1}",     raw.get("frag_d"),  f"mono_M{dm+1}",    raw.get("mono_d"))
-        erow(f"frag_M{am+1}",     raw.get("frag_a"),  f"mono_M{am+1}",    raw.get("mono_a"))
-        erow(f"frag_M{dm+1}M{am+1}", raw.get("frag_da"))
-
-        lines += [T,
-                  f"    MTA_{tag}  : {fmt(res['hbe'])} kcal/mol   |   Dimer : {fmt(res['dimer'])} kcal/mol   |   Coop  : {fmt(res['coop'])} kcal/mol",
-                  ""]
-
-    # ── Coordinates section (inline, no separate file) ────────────────────────
-    lines += ["","  COORDINATES","  " + "="*91,""]
-    all_i = [i for m in monomers for i in m]
-    lines.append(f"  # Parent molecule : {prefix}_M  ({len(all_i)} atoms, {n_mono} monomers)")
-    lines.append(xyz_block_str(f"{prefix} parent molecule",all_i,atoms))
-
-    for mi,m in enumerate(monomers):
-        lines.append(f"  # Monomer M{mi+1} : {mono_label(mi,monomers,atoms)}")
-        lines.append(xyz_block_str(f"{prefix}_mono_M{mi+1}",m,atoms))
-
-    FRAG_ORDER = [
-        ("frag_donor",    "primary frag (donor side)"),
-        ("frag_acceptor", "primary frag (acceptor side)"),
-        ("frag_overlap",  "overlap frag"),
-        ("dimer",         "dimer"),
+def write_gjf(job, atoms, cfg):
+    route = f"#P {cfg.level} SP nosymm"
+    if job.freq:
+        route += " freq"
+    if cfg.keywords:
+        route += f" {cfg.keywords}"
+    lines = [
+        f"%chk={os.path.splitext(job.gjf)[0]}.chk",
+        f"%nproc={cfg.nproc}",
+        f"%mem={cfg.mem}",
+        route, "",
+        job.title, "",
+        f"{cfg.charge} {cfg.mult}",
     ]
-    for r in records:
-        hb  = r["hb"]; dm,am = hb["dm"],hb["am"]
-        tag = f"HB{r['n']}: {lbl(hb['di'],atoms)}-{lbl(hb['hi'],atoms)}...{lbl(hb['ai'],atoms)}"
-        lines += [f"  # {'='*70}",f"  # {tag}",f"  # {'='*70}",""]
-        frag_map = {
-            "frag_donor":    [i for mi,m in enumerate(monomers) for i in m if mi!=dm],
-            "frag_acceptor": [i for mi,m in enumerate(monomers) for i in m if mi!=am],
-            "frag_overlap":  [i for mi,m in enumerate(monomers) for i in m if mi not in (dm,am)],
-            "dimer":         monomers[dm]+monomers[am],
-        }
-        for key,desc in FRAG_ORDER:
-            fname = {
-                "frag_donor":    os.path.basename(frag_gjf(out_dir,prefix,r['n'],dm,am,"donor")),
-                "frag_acceptor": os.path.basename(frag_gjf(out_dir,prefix,r['n'],dm,am,"acceptor")),
-                "frag_overlap":  os.path.basename(frag_gjf(out_dir,prefix,r['n'],dm,am,"overlap")),
-                "dimer":         os.path.basename(dimer_gjf(out_dir,prefix,r['n'],dm,am)),
-            }[key]
-            lines.append(f"  # {tag} | {desc} [{fname}]")
-            lines.append(xyz_block_str(f"{tag} | {desc}",frag_map[key],atoms))
+    lines += [str(atoms[i]) for i in job.atoms]
+    with open(job.gjf, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n\n\n")
 
-    text = "\n".join(lines)
-    print(text)
-    open(path,"w",encoding="utf-8").write(text)
 
-# ── main ──────────────────────────────────────────────────────────────────────
-def run_one(xyz,cfg,verbose):
-    mode     = cfg["mode"]
+def read_log(path):
+    """Return the log text if the job terminated normally, otherwise None."""
+    if not os.path.isfile(path):
+        return None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        text = f.read()
+    return text if "Normal termination" in text else None
+
+
+# Total energies as printed by Gaussian, from the lowest to the highest level.
+# The last match in the file is the energy of the requested method.
+ENERGY_PATTERN = re.compile(
+    r"SCF Done:.*?=\s*(?P<scf>\S+)"
+    r"|\bE2\([^)]+\)\s*=\s*\S+\s+E\([^)]+\)\s*=\s*(?P<double_hybrid>\S+)"
+    r"|\bEUMP2\s*=\s*(?P<mp2>\S+)"
+    r"|(?<!D)E\(CORR\)\s*=\s*(?P<cc>\S+)"
+    r"|\bCCSD\(T\)\s*=\s*(?P<ccsd_t>\S+)",
+    re.IGNORECASE)
+DIPOLE_PATTERN = re.compile(
+    r"Dipole moment \(field-independent basis, Debye\).*\n.*?Tot=\s*([-\d.]+)")
+
+
+def parse_log(text):
+    energy = dipole = None
+    for match in ENERGY_PATTERN.finditer(text):
+        energy = float(match.group(match.lastgroup).upper().replace("D", "E"))
+    match = DIPOLE_PATTERN.search(text)
+    if match:
+        dipole = float(match.group(1))
+    return Result(energy, dipole)
+
+
+def route_section(text):
+    """Route section of a Gaussian log, with wrapped lines joined."""
+    match = re.search(r"^ -+\n (#.*?)\n -+$", text, re.MULTILINE | re.DOTALL)
+    return match.group(1).replace("\n ", "") if match else ""
+
+
+def log_geometry(text):
+    """Input geometry of a Gaussian log as (element, x, y, z) tuples."""
+    match = re.search(r"Input orientation:\s*\n -+\n.*\n.*\n -+\n(.*?)\n -+\n",
+                      text, re.DOTALL)
+    if not match:
+        return None
+    geometry = []
+    for line in match.group(1).splitlines():
+        fields = line.split()
+        geometry.append((ELEMENTS[int(fields[1]) - 1], *map(float, fields[3:6])))
+    return geometry
+
+
+def same_geometry(atoms, geometry):
+    """True if both have the same atoms in the same places, in any order."""
+    left = list(geometry)
+    for atom in atoms:
+        match = next((other for other in left if other[0] == atom.element
+                      and all(abs(p - q) <= GEOMETRY_TOLERANCE
+                              for p, q in zip(atom[1:], other[1:]))), None)
+        if match is None:
+            return False
+        left.remove(match)
+    return not left
+
+
+def run_gaussian(job):
+    print(f"  Running {G16}: {os.path.basename(job.gjf)}", flush=True)
+    if subprocess.run([G16, job.gjf]).returncode != 0:
+        warn(f"{G16} failed for {job.gjf}")
+
+
+def run_missing_jobs(jobs, njob):
+    todo = [job for job in jobs.values() if read_log(job.log) is None]
+    if not todo:
+        return
+    if shutil.which(G16) is None:
+        raise InputError(f"'{G16}' is not on the PATH; load Gaussian or use mode = gen.")
+    print(f"\n  Running {len(todo)} Gaussian jobs, {njob} at a time ...")
+    with ThreadPoolExecutor(max_workers=njob) as pool:
+        list(pool.map(run_gaussian, todo))
+
+
+def collect_results(jobs, atoms, cfg):
+    """Read the energy and dipole moment of every finished job."""
+    results = {}
+    for name, job in jobs.items():
+        text = read_log(job.log)
+        if text is None:
+            warn(f"missing or incomplete log - {job.log}")
+            results[name] = Result()
+            continue
+        route = route_section(text)
+        if route and cfg.level.lower() not in route.lower():
+            warn(f"{job.log} was not run at {cfg.level}: {route}")
+        results[name] = parse_log(text)
+        geometry = log_geometry(text)
+        if geometry and not same_geometry([atoms[i] for i in job.atoms], geometry):
+            warn(f"{job.log} has another geometry than the .xyz file; "
+                 "delete it and run the job again.")
+            results[name] = results[name]._replace(same_geometry=False)
+        if results[name].energy is None:
+            warn(f"no energy found in {job.log}")
+    return results
+
+
+def make_fchk(jobs):
+    for job in jobs:
+        stem = os.path.splitext(job.gjf)[0]
+        if not os.path.isfile(stem + ".chk") or os.path.isfile(stem + ".fchk"):
+            continue
+        if shutil.which(FORMCHK) is None:
+            warn(f"'{FORMCHK}' is not on the PATH; no .fchk files written.")
+            return
+        print(f"  Creating .fchk: {os.path.basename(stem)}.fchk")
+        subprocess.run([FORMCHK, stem + ".chk", stem + ".fchk"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# ---------------------------------------------------------------------------
+# Hydrogen bond energies
+# ---------------------------------------------------------------------------
+
+def combine(plus, minus):
+    """Sum of plus minus sum of minus in kcal/mol, or None if any is missing."""
+    if None in plus or None in minus:
+        return None
+    return (sum(plus) - sum(minus)) * HARTREE_TO_KCAL
+
+
+def rounded(value):
+    return None if value is None else round(value, 3)
+
+
+def hbond_energy(hb, energies):
+    """Energies of one hydrogen bond from the job energies in Hartree."""
+    i, j = hb.donor_mono + 1, hb.acceptor_mono + 1
+    mta = rounded(combine(
+        [energies[f"frag_M{i}"], energies[f"frag_M{j}"]],
+        [energies[pair_name("frag", hb.pair)], energies["M"]]))
+    dimer = rounded(combine(
+        [energies[f"mono_M{i}"], energies[f"mono_M{j}"]],
+        [energies[pair_name("dimer", hb.pair)]]))
+    coop = None if None in (mta, dimer) else round(mta - dimer, 3)
+    return HBEnergy(mta, dimer, coop)
+
+
+def cluster_energetics(hb_energies, energies, n_mono):
+    """Binding energy, sum of the MTA energies and their difference."""
+    n_hb = len(hb_energies)
+    binding = combine([energies[f"mono_M{m + 1}"] for m in range(n_mono)],
+                      [energies["M"]])
+    values = [e.mta for e in hb_energies]
+    total = None if None in values else round(sum(values), 3)
+    error = None if None in (binding, total) else rounded(abs(abs(binding) - total))
+
+    def per_hb(value):
+        return None if value is None else value / n_hb
+
+    return {
+        "binding": None if binding is None else abs(binding),
+        "binding_avg": None if binding is None else abs(per_hb(binding)),
+        "mta_sum": total,
+        "mta_avg": per_hb(total),
+        "error": error,
+        "error_avg": per_hb(error),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Summary
+# ---------------------------------------------------------------------------
+
+def fmt(value, decimals=3):
+    return "pending" if value is None else f"{value:.{decimals}f}"
+
+
+def header_section(cluster, cfg, xyz_file, run_time, totals):
+    level = f"{cfg.level}  {cfg.keywords}" if cfg.keywords else cfg.level
+    rows = [
+        ("Run Time", run_time, "No. of monomers", len(cluster.monomers)),
+        ("File", xyz_file, "No. of HB", len(cluster.hbonds)),
+        ("Mode", cfg.mode, "Binding energy", fmt(totals["binding"])),
+        ("Level of Theory", level, "Avg per HB", fmt(totals["binding_avg"])),
+        ("covtol_cutoff", cfg.cov_tol, "MTA_HBEs Sum", fmt(totals["mta_sum"])),
+        ("HB_acceptor", ", ".join(sorted(cfg.acceptors)),
+         "Avg per MTA_HB", fmt(totals["mta_avg"])),
+        ("HB_donor", ", ".join(sorted(cfg.donors)),
+         "Total MTA error", fmt(totals["error"])),
+        ("neigh_H_cutoff", cfg.neigh_cutoff, "Per-HB error", fmt(totals["error_avg"])),
+        ("hb_distance", f"{cfg.d_min} - {cfg.d_max}", "# All energies in kcal/mol", ""),
+        ("hb_angle", f"{cfg.a_min} - {cfg.a_max}", "", ""),
+    ]
+    lines = []
+    for left, left_value, right, right_value in rows:
+        line = f"  {left:<18}: {left_value}".ljust(52)
+        if right:
+            line += f"  {right:<20}: {right_value}"
+        lines.append(line)
+    return lines + [""]
+
+
+def table_section(cluster, hb_energies):
+    def monomer(m):
+        return f"M{m + 1} [{cluster.monomer_label(m, sep=' ')}]"
+
+    rows = [["HB Type", "Donor", "Acceptor", "r(D-H)", "r(H...A)", "r(D...A)",
+             "a(D-H...A)", "HB_MTA", "HB_Dimer", "HB_Coop"]]
+    for n, (hb, energy) in enumerate(zip(cluster.hbonds, hb_energies), 1):
+        rows.append([
+            f"HB{n} [{cluster.hbond_label(hb)}]",
+            monomer(hb.donor_mono), monomer(hb.acceptor_mono),
+            fmt(hb.r_dh), fmt(hb.r_ha), fmt(hb.r_da), fmt(hb.angle, 2),
+            fmt(energy.mta), fmt(energy.dimer), fmt(energy.coop)])
+    widths = [max(len(cell) for cell in column) + 2 for column in zip(*rows)]
+    lines = ["  ".join(cell.ljust(width) for cell, width in zip(row, widths))
+             for row in rows]
+    return lines + [""] + shared_pair_notes(cluster)
+
+
+def shared_pair_notes(cluster):
+    """Point out hydrogen bonds that MTA cannot separate."""
+    by_pair = {}
+    for n, hb in enumerate(cluster.hbonds, 1):
+        by_pair.setdefault(hb.pair, []).append(f"HB{n}")
+    notes = [f"  Note: {', '.join(names)} connect the same monomers "
+             f"(M{i + 1}, M{j + 1}). Each value is the energy of the whole pair, "
+             f"and it enters the sum {len(names)} times."
+             for (i, j), names in by_pair.items() if len(names) > 1]
+    return notes + [""] if notes else []
+
+
+def details_section(cluster, hb_energies, energies, xyz_file):
+    rule = "-" * 95
+    lines = ["  CALCULATION DETAILS", "",
+             f"  {xyz_file:<24} No of Atoms: {len(cluster.atoms):<8} "
+             f"No of Monomers: {len(cluster.monomers):<8} "
+             f"HB detected: {len(cluster.hbonds)}", ""]
+
+    for n, (hb, energy) in enumerate(zip(cluster.hbonds, hb_energies), 1):
+        i, j = hb.donor_mono + 1, hb.acceptor_mono + 1
+        columns = [("M", pair_name("dimer", hb.pair)),
+                   (f"frag_M{i}", f"mono_M{i}"),
+                   (f"frag_M{j}", f"mono_M{j}"),
+                   (pair_name("frag", hb.pair), None)]
+        lines += [f"  HB{n}: {cluster.hbond_label(hb)}", rule]
+        for left, right in columns:
+            title = "parent_M" if left == "M" else left
+            line = f"    {title:<12}  {fmt(energies[left], 6)}".ljust(42)
+            if right:
+                line += f"    {right:<12}  {fmt(energies[right], 6)}"
+            else:
+                line += "                              # Hartree"
+            lines.append(line)
+        lines += [rule,
+                  f"    MTA_HB{n}  : {fmt(energy.mta)} kcal/mol"
+                  f"   |   Dimer : {fmt(energy.dimer)} kcal/mol"
+                  f"   |   Coop  : {fmt(energy.coop)} kcal/mol", ""]
+    return lines
+
+
+def coordinates_section(cluster, jobs, results, prefix):
+    lines = ["", "  COORDINATES", "  " + "=" * 91, ""]
+
+    def add(name, heading):
+        job = jobs[name]
+        dipole = results[name].dipole
+        value = "pending" if dipole is None else f"{dipole:.4f} Debye"
+        lines.append(f"  # {heading}  [Dipole]  {value}")
+        lines.extend([str(len(job.atoms)), job.title])
+        lines.extend(str(cluster.atoms[i]) for i in job.atoms)
+        lines.append("")
+
+    def filename(name):
+        return os.path.basename(jobs[name].gjf)
+
+    n_mono = len(cluster.monomers)
+    add("M", f"Parent molecule : {prefix}_M  "
+             f"({len(cluster.atoms)} atoms, {n_mono} monomers)")
+    for m, members in enumerate(cluster.monomers):
+        add(f"mono_M{m + 1}",
+            f"Monomer M{m + 1} : {cluster.monomer_label(m)}  ({len(members)} atoms)")
+    for m in range(n_mono):
+        name = f"frag_M{m + 1}"
+        add(name, f"Primary fragment (remove M{m + 1}) : {filename(name)}")
+    for pair in cluster.pairs():
+        monomers = f"M{pair[0] + 1} and M{pair[1] + 1}"
+        overlap, dimer = pair_name("frag", pair), pair_name("dimer", pair)
+        if overlap in jobs:
+            add(overlap, f"Overlap fragment (remove {monomers}) : {filename(overlap)}")
+        add(dimer, f"Dimer (keep {monomers}) : {filename(dimer)}")
+    return lines
+
+
+# ---------------------------------------------------------------------------
+# Driver
+# ---------------------------------------------------------------------------
+
+def process(xyz_file, cfg, verbose=False):
+    """Run the whole workflow for one cluster."""
     run_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    if not os.path.isfile(xyz):
-        print(f"  ERROR: '{xyz}' not found - skipping.\n"); return
+    if not os.path.isfile(xyz_file):
+        raise InputError(f"'{xyz_file}' not found.")
 
-    prefix  = os.path.splitext(os.path.basename(xyz))[0]
+    prefix = os.path.splitext(os.path.basename(xyz_file))[0]
     out_dir = prefix
+    cluster = Cluster(read_xyz(xyz_file), cfg)
+    if not cluster.hbonds:
+        warn(f"no hydrogen bond found in {xyz_file}; check [THRESHOLDS].\n")
+        return
+
     os.makedirs(out_dir, exist_ok=True)
+    shutil.copy2(xyz_file, f"{out_dir}/{prefix}_M.xyz")
+    jobs = plan_jobs(cluster, prefix, out_dir, cfg.freq)
+    if cfg.mode != "calc":
+        for job in jobs.values():
+            write_gjf(job, cluster.atoms, cfg)
 
-    # copy xyz into directory as <prefix>_M.xyz (parent molecule)
-    parent_xyz = f"{out_dir}/{prefix}_M.xyz"
-    shutil.copy2(xyz, parent_xyz)
-    print(f"  Parent molecule  : {parent_xyz}")
+    if cfg.mode == "run":
+        run_missing_jobs(jobs, cfg.njob)
+    if cfg.mode == "generate":
+        results = {name: Result() for name in jobs}
+    else:
+        results = collect_results(jobs, cluster.atoms, cfg)
+        make_fchk(jobs.values() if cfg.fchk_all else [jobs["M"]])
 
-    atoms    = load_xyz(xyz)
-    monomers = find_monomers(atoms)
-    hbonds   = find_hbonds(atoms,monomers,cfg)
+    energies = {name: result.energy for name, result in results.items()}
+    if len(cluster.monomers) == 2:
+        energies[pair_name("frag", (0, 1))] = 0.0  # nothing left to calculate
+    hb_energies = [hbond_energy(hb, energies) for hb in cluster.hbonds]
+    if verbose:
+        for n, e in enumerate(hb_energies, 1):
+            print(f"    HB{n}: MTA = {fmt(e.mta)}, dimer = {fmt(e.dimer)}, "
+                  f"coop = {fmt(e.coop)}")
 
-    print(f"  Monomers detected: {len(monomers)}")
-    print(f"  H-bonds detected : {len(hbonds)}")
+    totals = cluster_energetics(hb_energies, energies, len(cluster.monomers))
+    lines = header_section(cluster, cfg, xyz_file, run_time, totals)
+    lines += table_section(cluster, hb_energies)
+    changed = sum(not result.same_geometry for result in results.values())
+    if changed:
+        lines += [f"  WARNING: {changed} of {len(jobs)} logs have another geometry than "
+                  f"{xyz_file}.", "  The energies do not belong to this structure.", ""]
+    print("\n" + "\n".join(lines))
 
-    if not hbonds:
-        print(f"  No HB found in {xyz}. Adjust thresholds in INPUT.cfg.\n"); return
-
-    # write parent molecule gjf
-    p_gjf = parent_gjf(out_dir,prefix)
-    write_gjf(p_gjf, [i for m in monomers for i in m], atoms, cfg,
-              f"{prefix} parent molecule | {len(atoms)} atoms {len(monomers)} monomers")
-    cluster_e = get_energy(p_gjf, mode)
-
-    # write monomers
-    mono_e = monomer_energies(atoms,monomers,cfg,out_dir,prefix,mode)
-
-    # process each HB
-    records = []
-    for n,hb in enumerate(hbonds,1):
-        files   = build_fragments(hb,n,monomers,atoms,cfg,out_dir,prefix)
-        res,raw_e = compute_energies(files,mode)
-        if verbose:
-            print(f"    HB{n} files:")
-            for k,p in files.items(): print(f"      {k:<12}: {os.path.basename(p)}")
-        records.append({"n":n,"hb":hb,"res":res,"raw":raw_e})
-
-    if mode in ("run","calc"): cross_validate(records)
-
+    # The details and coordinates are long; they go only to the summary file.
+    lines += details_section(cluster, hb_energies, energies, xyz_file)
+    lines += coordinates_section(cluster, jobs, results, prefix)
     summary = f"{out_dir}/{prefix}_summary.txt"
-    write_summary(summary,records,atoms,monomers,mono_e,cluster_e,cfg,xyz,mode,run_time,prefix,out_dir)
-    print(f"\n  Summary -> {summary}  (coordinates included)\n")
+    with open(summary, "w", encoding="utf-8") as f:
+        f.write("\n".join([LOGO] + lines))
+    print(f"  Summary -> {summary}")
 
-def main():
-    ap = argparse.ArgumentParser(description="iHBEQuant: Individual HB Energy Quantifier")
-    ap.add_argument("-c","--config",  default="INPUT.cfg", help="config file [INPUT.cfg]")
-    ap.add_argument("-v","--verbose", action="store_true",  help="list gjf files written")
-    args = ap.parse_args()
-    cfg = load_cfg(args.config)
-    if cfg["mode"] not in ("generate","run","calc"):
-        sys.exit("ERROR: mode must be gen | run | cal")
-    xyz_list = cfg["xyz_list"]
-    if not xyz_list: sys.exit("ERROR: no .xyz file(s) found in xyz_file of INPUT.cfg.")
-    print(LOGO)
-    if len(xyz_list) > 1:
-        print(f"  Queued {len(xyz_list)} xyz files - running one by one:\n")
-        for i,xyz in enumerate(xyz_list,1): print(f"    [{i}] {xyz}")
-        print()
-    for xyz in xyz_list: run_one(xyz,cfg,args.verbose)
 
-if __name__ == "__main__": main()
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        prog="iHBEQuant", description="Individual hydrogen bond energies from MTA.")
+    ap.add_argument("-c", "--config", default="INPUT.cfg",
+                    help="configuration file (default: %(default)s)")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="also print the energies as they are computed")
+    ap.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    args = ap.parse_args(argv)
+
+    try:
+        cfg = load_config(args.config)
+    except InputError as err:
+        sys.exit(f"ERROR: {err}")
+
+    print(LOGO, end="")
+    failed = 0
+    for xyz_file in cfg.xyz_files:
+        try:
+            process(xyz_file, cfg, args.verbose)
+        except InputError as err:
+            print(f"  ERROR: {err}\n", file=sys.stderr)
+            failed += 1
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

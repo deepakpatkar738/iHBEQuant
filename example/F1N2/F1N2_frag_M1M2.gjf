@@ -1,0 +1,14 @@
+%chk=F1N2/F1N2_frag_M1M2.chk
+%nproc=8
+%mem=4GB
+#P MP2/aug-cc-pVTZ SP nosymm scf=tight
+
+F1N2 overlap frag | removed M1 and M2
+
+0 1
+N      -1.02963800   -1.16746500   -0.00001400
+H      -0.00990500   -1.28983200   -0.00004400
+H      -1.40510100   -1.64210300    0.81980000
+H      -1.40513300   -1.64202700   -0.81985600
+
+

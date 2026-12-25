@@ -1,442 +1,211 @@
 <p align="center">
-  <img src="iHBEQuant_logo.png" alt="iHBEQuant Logo" width="360"/>
-</p>
-
-<h1 align="center">iHBEQuant</h1>
-<h3 align="center">Individual Hydrogen Bond Energy Quantifier</h3>
-
-<p align="center">
-  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.6%2B-blue?logo=python&logoColor=white" alt="Python 3.6+"></a>
-  <a href="https://gaussian.com/"><img src="https://img.shields.io/badge/Gaussian-16-green" alt="Gaussian 16"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
-  <img src="https://img.shields.io/badge/Version-1.5-orange" alt="Version 1.5">
-  <img src="https://img.shields.io/badge/Platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey" alt="Platform">
-  <img src="https://img.shields.io/badge/Dependencies-None-brightgreen" alt="No dependencies">
+  <img src="figures/iHBEQuant_logo.png" alt="iHBEQuant, Individual Hydrogen Bond Energy Quantifier" width="360"/>
 </p>
 
 <p align="center">
-  <b>Automated individual hydrogen bond energy calculation using the Molecular Tailoring Approach (MTA)</b>
+  <img src="https://img.shields.io/badge/Version-2.0-orange" alt="Version 2.0">
+  <a href="https://www.python.org/"><img src="https://img.shields.io/badge/Python-3.6%2B-blue" alt="Python 3.6+"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow" alt="License: MIT"></a>
 </p>
 
----
+iHBEQuant calculates the energy of each individual hydrogen bond in a molecular cluster with the molecular tailoring approach (MTA). From one optimized geometry it finds the molecules and the hydrogen bonds, writes the Gaussian 16 inputs, runs them if you wish, and combines the energies.
 
-## Table of Contents
+For every hydrogen bond it gives, in kcal/mol:
 
-- [Overview](#overview)
-- [Workflow](#workflow)
-- [Theory & Equations](#theory--equations)
-- [Features](#features)
-- [Requirements](#requirements)
-- [Installation](#installation)
-- [Quick Start](#quick-start)
-- [Configuration](#configuration)
-- [Usage](#usage)
-- [Output](#output)
-- [Example](#example)
-- [Limitations](#limitations)
-- [Tips for Reliable Results](#tips-for-reliable-results)
-- [Citations](#citations)
-- [Author](#author)
-- [License](#license)
+| Energy | Symbol | Meaning |
+|--------|--------|---------|
+| MTA | $E_\text{HB}^\text{MTA}$ | strength of the bond when the hydrogen bond network is present |
+| Dimer | $E_\text{HB}^\text{Dimer}$ | strength of the same bond when the network is not present, only its two molecules |
+| Cooperativity | $E_\text{HB}^\text{Coop}$ | the difference: what the network adds to the bond, or takes from it |
 
----
+**Contents:** [Installation](#installation) · [Your own cluster](#your-own-cluster) · [Workflow](#workflow) · [Method](#method) · [Input file](#input-file) · [Output](#output) · [Before you trust the numbers](#before-you-trust-the-numbers) · [Citations](#citations)
 
-## Overview
-
-Hydrogen bonds govern molecular recognition, crystal packing, protein folding, and the physical properties of liquids and solids. Standard quantum chemical calculations return only a *total* interaction energy for a cluster, making it impossible to directly assess the role of each individual hydrogen bond. **iHBEQuant** solves this by implementing the **Molecular Tailoring Approach (MTA)** for automated individual hydrogen bond energy (HBE) quantification. Given a cluster geometry in XYZ format, it:
-
----
-
-## Workflow
-
-The complete iHBEQuant pipeline — from a single XYZ file to a fully annotated energy summary:
-
-<p align="center">
-  <img src="iHBEQuant_workflow.svg" alt="iHBEQuant Workflow Diagram" width="800"/>
-</p>
-
-| Step | Description |
-|------|-------------|
-| **0 — Read XYZ** | Parse Cartesian coordinates and element symbols |
-| **1 — Monomer detection** | Flood-fill on covalent bonds to assign atoms to monomers M1, M2, … |
-| **2 — HB detection** | Geometry-driven D–H···A search with configurable distance and angle thresholds |
-| **3 — Generate parent `.gjf`** | Full N-monomer cluster single-point input |
-| **4 — Generate monomer `.gjf` files** | One isolated monomer input per fragment |
-| **5 — Generate primary fragment `.gjf` files** | Cluster-minus-one-monomer inputs |
-| **6 — Generate pair files per HB** | Overlap fragment (cluster − D − A) and isolated dimer (D + A) |
-| **7 — Run Gaussian 16** | Submit all `.gjf` files; up to `njob` jobs run in parallel |
-| **8 — Compute HB energies** | Apply MTA formulae to extract $E_\text{HB}^\text{MTA}$, $E_\text{HB}^\text{Dimer}$, $\Delta E_\text{HB}^\text{Coop}$ |
-| **9 — Write summary** | `_summary.txt` with header table, per-HB energy table, raw Hartree energies, and all fragment coordinates |
-
----
-
-## Theory & Equations
-
-iHBEQuant implements the MTA fragmentation scheme of Ahirwar, Gadre & Deshmukh (2020), extended by Patkar et al. (2021–2022).
-
-### Fragment energies required per HB
-
-For hydrogen bond $n$ between donor monomer $i$ and acceptor monomer $j$ in an $N$-monomer cluster, seven single-point energies are required:
-
-| Symbol | File | Description |
-|--------|------|-------------|
-| $E_\text{M}$ | `prefix_M.gjf` | Full $N$-monomer parent cluster |
-| $E_{\text{frag},i}$ | `prefix_frag_Mi.gjf` | Cluster with monomer $i$ removed |
-| $E_{\text{frag},j}$ | `prefix_frag_Mj.gjf` | Cluster with monomer $j$ removed |
-| $E_{\text{frag},ij}$ | `prefix_frag_MiMj.gjf` | Cluster with both $i$ and $j$ removed (overlap) |
-| $E_{\text{dimer},ij}$ | `prefix_dimer_MiMj.gjf` | Isolated donor–acceptor dimer |
-| $E_{\text{mono},i}$ | `prefix_mono_Mi.gjf` | Isolated donor monomer |
-| $E_{\text{mono},j}$ | `prefix_mono_Mj.gjf` | Isolated acceptor monomer |
-
----
-
-### 1. MTA Hydrogen Bond Energy
-
-The individual HB energy of HB $n$ **within the full cluster environment** — denoted $E_\text{HB}^\text{MTA}$:
-
-$$\boxed{
-E_\text{HB}^\text{MTA} \;=\;
-\Bigl[\bigl(E_{\text{frag},i} + E_{\text{frag},j} - E_{\text{frag},ij}\bigr) - E_\text{M}\Bigr]
-\times 627.5095 \quad \text{kcal mol}^{-1}
-}$$
-
-The three-fragment inclusion–exclusion reconstructs the D···A pair contribution within the cluster; subtracting $E_\text{M}$ isolates the individual HB.
-
----
-
-### 2. Dimer Hydrogen Bond Energy
-
-The **pairwise interaction energy of the isolated donor–acceptor dimer** in vacuum — denoted $E_\text{HB}^\text{Dimer}$:
-
-$$\boxed{
-E_\text{HB}^\text{Dimer} \;=\;
-\Bigl[E_{\text{mono},i} + E_{\text{mono},j} - E_{\text{dimer},ij}\Bigr]
-\times 627.5095 \quad \text{kcal mol}^{-1}
-}$$
-
-This is the conventional counterpoise-free interaction energy with no influence from remaining monomers.
-
----
-
-### 3. Cooperativity Energy
-
-The many-body enhancement (cooperative) or weakening (anti-cooperative) due to the surrounding cluster — denoted $\Delta E_\text{HB}^\text{Coop}$:
-
-$$\boxed{
-\Delta E_\text{HB}^\text{Coop} \;=\; E_\text{HB}^\text{MTA} \;-\; E_\text{HB}^\text{Dimer}
-}$$
-
-| Sign | Interpretation |
-|------|---------------|
-| $\Delta E_\text{HB}^\text{Coop} > 0$ | Cluster environment **strengthens** the HB (cooperative) |
-| $\Delta E_\text{HB}^\text{Coop} < 0$ | Cluster environment **weakens** the HB (anti-cooperative) |
-| $\Delta E_\text{HB}^\text{Coop} = 0$ | No environmental influence (purely pairwise) |
-
----
-
-### 4. Cluster Binding Energy
-
-Total stabilization energy of the $N$-monomer cluster — denoted $E_\text{HB}^\text{BE}$:
-
-$$\boxed{
-E_\text{HB}^\text{BE} \;=\;
-\left(E_\text{M} - \sum_{k=1}^{N} E_{\text{mono},k}\right)
-\times 627.5095 \quad \text{kcal mol}^{-1}
-}$$
-
-**Average binding energy per hydrogen bond** ($n_\text{HB}$ = number of detected HBs), denoted $E_\text{HB}^\text{ABE}$:
-
-$$\boxed{
-E_\text{HB}^\text{ABE} \;=\; \frac{E_\text{HB}^\text{BE}}{n_\text{HB}}
-}$$
-
----
-
-### 5. MTA Error — Internal Consistency Diagnostic
-
-The MTA error quantifies the deviation between the total binding energy and the sum of individual HBEs — denoted $E_\text{HB}^\text{Err}$:
-
-$$\boxed{
-E_\text{HB}^\text{Err} \;=\;
-\left|\,\bigl|E_\text{HB}^\text{BE}\bigr| \;-\; \sum_{n=1}^{n_\text{HB}} E_{\text{HB},n}^\text{MTA}\,\right|
-}$$
-
-**Per-HB MTA error**, denoted $E_\text{HB}^\text{AErr}$:
-
-$$\boxed{
-E_\text{HB}^\text{AErr} \;=\; \frac{E_\text{HB}^\text{Err}}{n_\text{HB}}
-}$$
-
-
----
-
-### Summary of notation
-
-| Symbol | Meaning |
-|--------|---------|
-| $E_\text{HB}^\text{MTA}$ | Individual HB energy in the cluster (MTA) |
-| $E_\text{HB}^\text{Dimer}$ | Isolated pairwise HB energy |
-| $\Delta E_\text{HB}^\text{Coop}$ | Cooperativity energy |
-| $E_\text{HB}^\text{BE}$ | Total cluster binding energy |
-| $E_\text{HB}^\text{ABE}$ | Average binding energy per HB |
-| $E_\text{HB}^\text{Err}$ | Total MTA error |
-| $E_\text{HB}^\text{AErr}$ | Per-HB MTA error |
-
----
-
-## Features
-
-- **Automatic HB detection** — geometry-driven D–H···A search with fully configurable distance and angle thresholds
-- **Three run modes** — `gen` (write files only), `run` (submit to Gaussian 16), `cal` (parse existing logs)
-- **Three energy components per HB** — $E_\text{HB}^\text{MTA}$, $E_\text{HB}^\text{Dimer}$, $\Delta E_\text{HB}^\text{Coop}$ for every detected hydrogen bond
-- **Cluster diagnostics** — $E_\text{HB}^\text{BE}$, $E_\text{HB}^\text{ABE}$, $E_\text{HB}^\text{Err}$, $E_\text{HB}^\text{AErr}$ for self-consistency checks
-- **Clear file-naming convention** — all outputs in a per-system subdirectory with structured naming
-- **Multi-file batch processing** — space-separated or bracketed `.xyz` list in `INPUT.cfg`
-- **Parallel Gaussian jobs** — configurable `njob` for concurrent execution
-- **Supports DFT, MP2, CCSD(T)** — any single-point method available in Gaussian 16
-- **Zero dependencies** — Python standard library only; no `pip install` required
-- **Coordinates embedded in summary** — all fragment geometries and dipole moments written to `_summary.txt`
-
----
-
-## Requirements
-
-- **Python 3.6+** — standard library only
-- **[Gaussian 16](https://gaussian.com/)** — `g16` must be on system `$PATH` (required for `run` and `cal` modes; `gen` mode works without Gaussian)
-- `formchk` — optional, for generating `.fchk` checkpoint files
-
----
+The [user manual](manual/iHBEQuant_manual.pdf) (PDF, 7 pages) has the algorithm chart, a worked example and a list of messages.
 
 ## Installation
 
+You need Python 3.6 or newer; no other packages are used. Gaussian 16 (`g16`) is needed only to run the calculations.
+
 ```bash
 git clone https://github.com/deepakpatkar738/iHBEQuant.git
-cd iHBEQuant
+cd iHBEQuant/example
+python ../iHBEQuant.py
 ```
 
-No compilation or package installation needed. Run directly with:
+This runs the F1O2 example (two water molecules and one HF) from finished Gaussian logs, so Gaussian is not needed. The table should show:
 
-```bash
-python iHBEQuant_F.py
-```
+| | D–H···A | MTA | Dimer | Coop |
+|---|---|---:|---:|---:|
+| HB1 | O1–H3···F7 | 6.309 | 3.418 | 2.891 |
+| HB2 | O4–H5···O1 | 7.623 | 4.732 | 2.891 |
+| HB3 | F7–H8···O4 | 11.740 | 8.850 | 2.890 |
 
----
+Two more finished examples are in the same folder:
 
-## Quick Start
+| Example | Cluster | What it shows | Command |
+|---------|---------|---------------|---------|
+| F1N2 | ring of one HF and two NH<sub>3</sub> | a strong F–H···N bond (16.292) beside weak N–H···F (5.048) and N–H···N (5.258) bonds | `python ../iHBEQuant.py -c F1N2.cfg` |
+| O2S2 | ring of two H<sub>2</sub>O and two H<sub>2</sub>S | four different bonds, O–H···O, O–H···S, S–H···O and S–H···S, each with its own cooperativity; the longer bonds to sulfur need `hb_distance_max = 3.0` | `python ../iHBEQuant.py -c O2S2.cfg` |
 
-1. Place your cluster geometry as a standard XYZ file (e.g. `F3N1.xyz`) in the working directory.
-2. Edit `INPUT.cfg` — set the XYZ filename, method, basis set, charge, multiplicity, and run mode.
-3. Execute:
+Energies are MTA energies in kcal/mol.
 
-```bash
-python iHBEQuant_F.py -c INPUT.cfg
-```
+## Your own cluster
 
-Results appear in a subdirectory named after your XYZ file (e.g. `F3N1/`).
+1. Put the optimized geometry, for example `cluster.xyz`, and `INPUT.cfg` in one folder.
+2. In `INPUT.cfg`, set `xyz_file`, `method`, `basis`, `charge` and `multiplicity`.
+3. Choose the `mode`:
 
----
+   | Mode | What it does |
+   |------|--------------|
+   | `gen` | writes the Gaussian inputs and stops; no job is started |
+   | `run` | writes the inputs, runs the jobs that have no finished log, and computes the energies |
+   | `cal` | reads finished logs and computes the energies; writes no inputs and starts no jobs |
 
-## Configuration
+4. Run the program from that folder:
 
-All run parameters are controlled through a plain-text `INPUT.cfg` file. Inline `#` comments are stripped automatically.
+   ```bash
+   python /path/to/iHBEQuant.py
+   ```
 
-```ini
-[SYSTEM]
-xyz_file  = [F3N1.xyz
-             F3N2.xyz]       # one or more XYZ files (brackets support multi-line lists)
-nproc     = 16               # CPU cores per Gaussian job
-mem       = 16GB             # memory per Gaussian job
-chk       = N                # Y → generate .fchk for all fragments; N → parent only
+5. Check that the number of monomers and hydrogen bonds is what you expect.
+6. After `gen`, submit the `.gjf` files through your queue and keep the `.log` files beside them. Then set `mode = cal` and run the program again.
 
-[THEORY]
-method       = MP2           # DFT functional, MP2, CCSD, CCSD(T), etc.
-basis        = aug-cc-pVTZ   # basis set (Gaussian notation)
-frq          = N             # Y → add freq keyword to parent calculation
-keywords     = scf=tight     # any extra Gaussian route keywords
-charge       = 0             # total charge of the cluster
-multiplicity = 1             # spin multiplicity
+The results are in `cluster/cluster_summary.txt`.
 
-[THRESHOLDS]
-covtol_cutoff    = 0.3       # covalent bond tolerance (Å) — see tuning guide
-HB_acceptor      = F, O, N, S
-HB_donor         = F, O, N, S
-neigh_H_cutoff   = 2.5      # pre-screening radius for H···A search (Å)
-hb_distance_min  = 1.3      # H···A minimum distance (Å)
-hb_distance_max  = 2.3      # H···A maximum distance (Å)
-hb_angle_min     = 120.0    # D–H···A minimum angle (degrees)
-hb_angle_max     = 180.0    # D–H···A maximum angle (degrees)
+Options: `-c FILE` uses another configuration file, `-v` also prints the energies as they are computed, and `--version` prints the version.
 
-[RUN]
-mode = run                   # gen | run | cal   (see below)
-njob = 2                     # number of parallel Gaussian jobs (mode=run only)
-```
+## Workflow
 
-> **Important:** `charge` and `multiplicity` apply to the full cluster and are inherited by all fragment calculations. iHBEQuant does **not** auto-detect charges from the XYZ file.
+Shown for the F1O2 example at MP2/aug-cc-pVTZ:
 
-### Run mode reference
+<p align="center">
+  <img src="figures/iHBEQuant_workflow.svg" alt="The seven steps of iHBEQuant, from the xyz file to the summary" width="800"/>
+</p>
 
-| Mode | What it does |
-|------|-------------|
-| `gen` | Only generates `.gjf` input files — no Gaussian run |
-| `run` | Generates `.gjf` files, runs Gaussian (up to `njob` in parallel), then computes energies |
-| `cal` | Reads existing `.log` files and computes energies — skips generation and submission |
+A cluster of $N > 2$ molecules with $P$ hydrogen-bonded pairs needs $1 + 2N + 2P$ single points.
 
-Use `gen` first to inspect the fragment files, then switch to `run`, or submit jobs manually and use `cal`.
+## Method
 
-### Tuning `covtol_cutoff`
+For a hydrogen bond between monomers M<sub>i</sub> and M<sub>j</sub> of the parent cluster M:
 
-| Value | When to use |
-|-------|-------------|
-| 0.2–0.3 Å | Short/strong H-bonds (e.g. NH₃···HF); tight monomer assignment |
-| 0.4–0.5 Å | Typical organic molecules |
-| 0.6–0.8 Å | Metal–ligand bonds or weakly-bonded systems |
+$$E_\text{HB}^\text{MTA} = E_{\text{frag},i} + E_{\text{frag},j} - E_{\text{frag},ij} - E_\text{M}$$
 
-If two molecules incorrectly merge into one monomer → **decrease** `covtol_cutoff`.  
-If a real covalent bond is incorrectly broken → **increase** `covtol_cutoff`.
+$$E_\text{HB}^\text{Dimer} = E_{\text{mono},i} + E_{\text{mono},j} - E_{\text{dimer},ij}$$
 
----
+$$E_\text{HB}^\text{Coop} = E_\text{HB}^\text{MTA} - E_\text{HB}^\text{Dimer}$$
 
-## Usage
+| Symbol | File for M1 and M2 | Structure |
+|--------|------|-----------|
+| $E_\text{M}$ | `cluster_M.gjf` | parent cluster |
+| $E_{\text{mono},i}$ | `cluster_mono_M1.gjf` | one monomer |
+| $E_{\text{frag},i}$ | `cluster_frag_M1.gjf` | parent cluster without M<sub>i</sub> |
+| $E_{\text{frag},ij}$ | `cluster_frag_M1M2.gjf` | parent cluster without M<sub>i</sub> and M<sub>j</sub> |
+| $E_{\text{dimer},ij}$ | `cluster_dimer_M1M2.gjf` | dimer (pair) of M<sub>i</sub> and M<sub>j</sub> |
 
-```bash
-python iHBEQuant_F.py                  # use default INPUT.cfg
-python iHBEQuant_F.py -c myrun.cfg     # custom config file
-python iHBEQuant_F.py -c myrun.cfg -v  # verbose: print energies as computed
-```
+The dimer energy is the usual supramolecular approach. A positive cooperativity means that the network strengthens the bond, and a negative value that it weakens it. All molecules keep their cluster geometry, and no counterpoise correction is made.
 
-### Command-line arguments
+The binding energy (BE) of the parent cluster is compared with the sum of the MTA energies:
 
-| Flag | Default | Description |
-|------|---------|-------------|
-| `-c`, `--config` | `INPUT.cfg` | Path to the configuration file |
-| `-v`, `--verbose` | off | Print all generated `.gjf` filenames and energies to screen |
+$$E_\text{BE} = \left\lvert E_\text{M} - \sum_k E_{\text{mono},k} \right\rvert \qquad \text{MTA error} = \left\lvert E_\text{BE} - \sum E_\text{HB}^\text{MTA} \right\rvert$$
 
----
+The method was introduced for water clusters by Ahirwar, Gadre and Deshmukh, *J. Phys. Chem. A* **2020**, *124*, 6699–6706 ([DOI](https://doi.org/10.1021/acs.jpca.0c05631)).
+
+## Input file
+
+Everything after a `#` in `INPUT.cfg` is a comment.
+
+| Section | Key | Meaning | If missing |
+|---------|-----|---------|------------|
+| `[SYSTEM]` | `xyz_file` | one file, or a list such as `[a.xyz b.xyz]` | error |
+| | `nproc`, `mem` | processors and memory for each Gaussian job | 8, 4GB |
+| | `chk` | `Y`: make `.fchk` files for all jobs; `N`: only for the parent cluster | N |
+| `[THEORY]` | `method`, `basis` | in Gaussian notation | B3LYP, 6-311+G(d,p) |
+| | `keywords` | extra words for the route line, such as `scf=tight` | none |
+| | `frq` | `Y`: add `freq` for the parent cluster | N |
+| | `charge`, `multiplicity` | used for every job | 0, 1 |
+| `[THRESHOLDS]` | `covtol_cutoff` | tolerance for a covalent bond, in Å | 0.5 |
+| | `HB_acceptor` | elements allowed as acceptor | F, O, N, S |
+| | `HB_donor` | elements allowed as donor | F, O, N, S, C, Cl |
+| | `neigh_H_cutoff` | search radius around H, in Å | 2.5 |
+| | `hb_distance_min`, `hb_distance_max` | limits for the H···A distance, in Å | 1.2, 2.5 |
+| | `hb_angle_min`, `hb_angle_max` | limits for the D–H···A angle, in degrees | 100, 180 |
+| `[RUN]` | `mode` | `gen`, `run` or `cal` | gen |
+| | `njob` | Gaussian jobs at the same time, for `run` | 1 |
+
+A `run` uses up to `nproc` × `njob` processors.
+
+If the monomers or hydrogen bonds are not what you expect:
+
+| Problem | What to change |
+|---------|----------------|
+| Two molecules are counted as one | decrease `covtol_cutoff`, for example to 0.3 for short, strong bonds |
+| One molecule is split into two | increase `covtol_cutoff` |
+| A hydrogen bond is missing | increase `hb_distance_max` or decrease `hb_angle_min` |
+| A contact beyond 2.5 Å is missing | increase `neigh_H_cutoff` as well |
+| Too many weak contacts | decrease `hb_distance_max` or increase `hb_angle_min` |
 
 ## Output
 
-For each input XYZ file (e.g. `F3N1.xyz`), a subdirectory `F3N1/` is created:
+All files go to a folder named after the `.xyz` file. `*_summary.txt` contains:
 
-```
-F3N1/
-├── F3N1_M.gjf               ← parent cluster input
-├── F3N1_M.log               ← parent cluster output (after run)
-├── F3N1_mono_M1.gjf         ← monomer inputs
-├── F3N1_mono_M2.gjf
-├── F3N1_frag_M1.gjf         ← primary fragment inputs
-├── F3N1_frag_M2.gjf
-├── HB1_F3N1_frag_M1M4.gjf  ← overlap fragment inputs (per HB)
-├── HB1_F3N1_dimer_M1M4.gjf ← dimer inputs (per HB)
-├── ...
-└── F3N1_summary.txt         ← MAIN RESULT FILE
-```
+1. the settings, the binding energy, the sum of the MTA energies and the MTA error
+2. one line for each hydrogen bond, with its geometry and the three energies
+3. the energies in hartree behind each hydrogen bond
+4. the coordinates and dipole moments of all structures
 
-### Summary file sections
+Atom labels such as O4 follow the atom order of the `.gjf` files, which can differ from the order in your `.xyz` file. Energies that still need a log are shown as `pending`.
 
-**1. Header table** — run metadata, level of theory, geometry thresholds, and cluster-level energetics ($E_\text{HB}^\text{BE}$, $E_\text{HB}^\text{ABE}$, $E_\text{HB}^\text{Err}$, $E_\text{HB}^\text{AErr}$)
+## Before you trust the numbers
 
-**2. HB energy table** — one row per detected HB with D–H···A geometry and all three energies ($E_\text{HB}^\text{MTA}$, $E_\text{HB}^\text{Dimer}$, $\Delta E_\text{HB}^\text{Coop}$)
+**Finished logs are reused.** If a log has another geometry, method or basis than your input, the program prints a warning but still uses its energy. Delete that log and run the job again. Changes of `keywords`, `charge` or `multiplicity` are not detected; after such a change, use a new file name or delete the old logs.
 
-**3. Calculation details** — raw Hartree energies for every fragment involved in each HB
+**Do not start `run` while the same jobs are still running.** An unfinished log counts as missing, so the job would be started again and its log overwritten.
 
-**4. Coordinates** — Cartesian coordinates and dipole moments (Debye) for every structure
+**`gen` and `run` rewrite the `.gjf` files.** Inputs that you corrected by hand are lost; use `cal` after such changes.
 
----
+**Ions and radicals.** Charge and multiplicity are the same for every job. Such clusters need inputs corrected by hand.
 
-## Example — F₃N₁
+**Two hydrogen bonds between the same two molecules** cannot be separated. Both get the energy of the whole pair, which then enters the MTA sum twice. The summary prints a note.
 
-The repository includes the cyclic **F₃N₁** cluster (3 HF + 1 NH₃, 10 atoms, 4 monomers) as the primary test case.
+**Intramolecular hydrogen bonds** are not considered.
 
-**Input: `F3N1.xyz`**
+**The MTA error is not zero in a cooperative cluster,** because the same many-body energy is part of several bonds. For F1O2 it is 5.781 kcal/mol, twice the three-body energy.
 
-```
-10
-F3N1
-F   0.528938   1.580681  -0.060889
-H  -0.484242   1.233697   0.014026
-F   1.713097  -0.549999  -0.092566
-H   0.699939  -0.530521   0.019049
-F  -2.194827  -0.990965   0.135048
-H  -1.295793  -0.513742  -0.005226
-N  -0.038671  -0.062576  -0.009524
-H   0.018023   0.028039   1.019697
-H   0.862248   0.028748  -0.500004
-H  -0.032059  -1.085248  -0.252695
+**Energies** are read for HF and DFT, double hybrids, MP2, CCSD and CCSD(T). For any other method, compare one energy in the summary with its log.
+
+**Covalent radii** are included for H, C, N, O, F, Si, P, S and Cl; other elements get 0.90 Å. Check the monomers carefully if your cluster has other elements.
+
+## Tests
+
+From the main folder, without Gaussian:
+
+```bash
+python -m unittest discover tests
 ```
 
-**Results at MP2/aug-cc-pVTZ (`scf=tight`):**
-
-```
-  Run Time          : 2026-04-16 13:03:05             No. of monomers     : 4
-  File              : F3N1.xyz                        No. of HB           : 4
-  Mode              : run                             Binding energy      : 50.593
-  Level of Theory   : MP2/aug-cc-pVTZ  scf=tight      Avg per HB          : 12.648
-  covtol_cutoff     : 0.3                             MTA_HBEs Sum        : 63.380
-  HB_acceptor       : F, N, O, S                      Avg per MTA_HB      : 15.845
-  HB_donor          : C, CL, F, N, O, S               Total MTA error     : 12.787
-  neigh_H_cutoff    : 2.5                             Per-HB error        : 3.197
-  hb_distance       : 1.3 - 2.3                       # All energies in kcal/mol:
-  hb_angle          : 120.0 - 180.0
-
-HB Type             Donor                Acceptor             r(D-H)  r(H...A)  r(D...A)  a(D-H...A)  HB_MTA   HB_Dimer  HB_Coop
-HB1 [F1-H2...N7]    M1 [F1 H2]           M4 [N7 H8 H9 H10]   1.074   1.372     2.443     174.12      30.583   19.601    10.982
-HB2 [F3-H4...F1]    M2 [F3 H4]           M1 [F1 H2]           0.975   1.472     2.438     169.85      15.937    4.160    11.777
-HB3 [F5-H6...F3]    M3 [F5 H6]           M2 [F3 H4]           0.952   1.597     2.537     168.27      10.176    4.443     5.733
-HB4 [N7-H8...F5]    M4 [N7 H8 H9 H10]    M3 [F5 H6]           1.026   1.973     2.916     151.54       6.684    1.747     4.937
-```
-
-| HB | Type | $E_\text{HB}^\text{MTA}$ | $E_\text{HB}^\text{Dimer}$ | $\Delta E_\text{HB}^\text{Coop}$ |
-|----|------|:---:|:---:|:---:|
-| HB1 | F–H···N | 30.58 | 19.60 | +10.98 |
-| HB2 | F–H···F | 15.94 | 4.16 | +11.78 |
-| HB3 | F–H···F | 10.18 | 4.44 | +5.73 |
-| HB4 | N–H···F | 6.68 | 1.75 | +4.94 |
-
-*All energies in kcal mol⁻¹.*
-
-All four HBs show **positive cooperativity**, confirming the cyclic cooperative character of the F₃N₁ cluster. The strongest cooperative enhancement is at HB2 (+11.8 kcal mol⁻¹), where the HF monomer acts simultaneously as donor and acceptor in the hydrogen-bond chain. The per-HB MTA error of 3.2 kcal mol⁻¹ is consistent with many-body effects beyond the pairwise level at this basis set.
-
----
-
-## Limitations
-
-- **Covalent radii** are hard-coded for H, C, N, O, F, S, P, Cl, Si. For other elements, extend the `COV_R` dictionary in the script.
-- **Charge and multiplicity** set in `[THEORY]` are applied uniformly to all fragments. For charged or open-shell clusters, set these carefully — iHBEQuant does not attempt to assign partial charges to individual fragments.
-- **MTA additivity error** arises from many-body terms beyond the pairwise level. Strong cooperativity or compact cyclic geometries typically give larger $E_\text{HB}^\text{AErr}$. Values below ~3–4 kcal mol⁻¹ indicate reliable decomposition.
-- **Gaussian 16 only** — the script calls `g16`. To use Gaussian 09, change the `G16` variable at the top of the script.
-
----
-
-## Tips for Reliable Results
-
-**Monomer splitting issues** — if monomers merge incorrectly, reduce `covtol_cutoff`. Print all pairwise interatomic distances to diagnose.
-
-**Missing HBs** — increase `hb_distance_max` (e.g. to 2.5 Å for weak HBs) or decrease `hb_angle_min` (e.g. to 100°). Keep `neigh_H_cutoff` slightly larger than `hb_distance_max`.
-
-**Parallel execution** — do not set `njob` larger than the available compute nodes; each job uses `nproc` cores and `mem` memory as specified.
-
-**Checkpoint files** — setting `chk=Y` generates formatted `.fchk` files for all fragments, usable in GaussView, NBO, or AIM analyses.
-
----
+Changes between versions are listed in the [changelog](CHANGELOG.md).
 
 ## Citations
 
-If you use iHBEQuant in published work, please cite all three papers:
+If you use iHBEQuant in published work, please cite:
 
-1. Patkar D; Ahirwar MB; Deshmukh MM *ChemPhysChem* **2022**, *23*, e202200476.
-2. Patkar D; Ahirwar MB; Deshmukh MM *ChemPhysChem* **2022**, *23*, e202200143.
-3. Patkar D; Ahirwar MB; Deshmukh MM *New J. Chem.* **2022**, *46*, 2368–2379.
+1. Ahirwar, M. B.; Patkar, D.; Yadav, I.; Deshmukh, M. M. Appraisal of individual hydrogen bond strengths and cooperativity in ammonia clusters via molecular tailoring approach. *Phys. Chem. Chem. Phys.* **2021**, *23*, 17224–17231. [DOI](https://doi.org/10.1039/D1CP02839A)
+2. Patkar, D.; Ahirwar, M. B.; Gadre, S. R.; Deshmukh, M. M. Unusually large hydrogen-bond cooperativity in hydrogen fluoride clusters, (HF)<sub>n</sub>, n = 3 to 8, revealed by the molecular tailoring approach. *J. Phys. Chem. A* **2021**, *125*, 8836–8845. [DOI](https://doi.org/10.1021/acs.jpca.1c06478)
+3. Patkar, D.; Ahirwar, M. B.; Shrivastava, S. P.; Deshmukh, M. M. Assessment of hydrogen bond strengths and cooperativity in self- and cross-associating cyclic (HF)<sub>m</sub>(H<sub>2</sub>O)<sub>n</sub> (m + n = 2 to 8) clusters. *New J. Chem.* **2022**, *46*, 2368–2379. [DOI](https://doi.org/10.1039/D1NJ05431G)
+4. Patkar, D.; Ahirwar, M. B.; Deshmukh, M. M. Energetic ordering of hydrogen bond strengths in methanol–water clusters: insights via molecular tailoring approach. *ChemPhysChem* **2022**, *23*, e202200143. [DOI](https://doi.org/10.1002/cphc.202200143)
+5. Patkar, D.; Ahirwar, M. B.; Deshmukh, M. M. A tug of war between the self- and cross-associating hydrogen bonds in neutral ammonia–water clusters: energetic insights by molecular tailoring approach. *ChemPhysChem* **2022**, *23*, e202200476. [DOI](https://doi.org/10.1002/cphc.202200476)
+6. Ismail, T. M.; Patkar, D.; Sajith, P. K.; Deshmukh, M. M. Interplay of hydrogen, pnicogen, and chalcogen bonding in X(H<sub>2</sub>O)<sub>n=1–5</sub> (X = NO, NO<sup>+</sup>, and NO<sup>−</sup>) complexes: energetics insights via molecular tailoring approach. *J. Phys. Chem. A* **2023**, *127*, 10360–10374. [DOI](https://doi.org/10.1021/acs.jpca.3c04181)
+7. Ismail, T. M.; Patkar, D.; Sajith, P. K.; Deshmukh, M. M. Hydrogen bond strengths in microhydrated clusters of HNO and HONO: energetic insights via molecular tailoring approach. *New J. Chem.* **2024**, *48*, 11591–11605. [DOI](https://doi.org/10.1039/D4NJ02163K)
+8. Patkar, D. From weak to functional: network cooperativity effects in cyclic neutral (HF)<sub>m</sub>(NH<sub>3</sub>)<sub>n</sub> hydrogen-bonded clusters. *Phys. Chem. Chem. Phys.* **2026**, *28*, 25990–26000. [DOI](https://doi.org/10.1039/d6cp02870e)
 
----
+Preprints:
 
-## Author
+9. Patkar, D. How water content and branching shape the cooperativity of individual hydrogen bonds: from pure H<sub>2</sub>S to mixed H<sub>2</sub>O–H<sub>2</sub>S clusters. *ChemRxiv* **2026**. [DOI](https://doi.org/10.26434/chemrxiv-2025-gwdd6/v2)
+10. Patkar, D. HF···H<sub>2</sub>S hydrogen-bonded clusters as a model for probing subtle cooperative effects. *ChemRxiv* **2026**. [DOI](https://doi.org/10.26434/chemrxiv.15010862/v1)
+11. Patkar, D. Donor and acceptor branching suppresses hydrogen-bond cooperativity in mixed (NH<sub>3</sub>)<sub>m</sub>(H<sub>2</sub>S)<sub>n</sub> clusters. *ChemRxiv* **2026**. [DOI](https://doi.org/10.26434/chemrxiv.15012364/v1)
 
-**Deepak Patkar**
+## Author and license
 
-For questions, bug reports, or feature suggestions, please open a [GitHub Issue](../../issues) or submit a pull request.
+Deepak Patkar. For questions and bug reports, please open a [GitHub issue](https://github.com/deepakpatkar738/iHBEQuant/issues).
 
----
-
-## License
-
-This project is distributed under the [MIT License](LICENSE).
+Distributed under the [MIT License](LICENSE).

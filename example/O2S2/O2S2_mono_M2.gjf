@@ -1,0 +1,13 @@
+%chk=O2S2/O2S2_mono_M2.chk
+%nproc=16
+%mem=16GB
+#P MP2(full)/aug-cc-pVTZ SP nosymm scf=tight
+
+O2S2 monomer M2 | O4-H6-H5
+
+0 1
+O      -1.32144400    2.14997900    0.05998000
+H      -1.64904000    2.80828700   -0.56525800
+H      -0.34618600    2.21209900   -0.00114300
+
+
